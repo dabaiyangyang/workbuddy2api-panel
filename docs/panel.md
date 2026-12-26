@@ -13,6 +13,7 @@
 - [调用来源](#调用来源)
 - [更新提醒](#更新提醒)
 - [一键更新](#一键更新)
+- [全局公告](#全局公告)
 - [面板接口](#面板接口)
 - [安全](#安全)
 
@@ -110,6 +111,66 @@ IP 属于个人信息，所以由 `logging.request_client_info` 控制，默认�
 - 没有单独的开关，跟着「检查更新」（`panel.update_check`）走：关掉检查就不会出现「更新到 vX」按钮，但「版本信息」里仍然可以退回。
 - 多实例或 Kubernetes 部署时，一键更新只更新当前这一个实例，建议改镜像标签统一升级。
 
+## 全局公告
+
+网关启动后立即并每 15 分钟从 GitHub Raw 拉取一次本仓库的 `docs/announcements.json`（单次超时 10 秒，文件上限 256 KiB，最多保留 100 条有效公告），按源地址独立缓存 ETag 并携带 `If-None-Match` 以支持 `304 Not Modified`。主源请求失败、超时、非 200 HTTP、超过 256 KiB、非法 JSON、`schema_version` 不匹配或无缓存时意外返回 304 时，自动回退到 `cdn.jsdelivr.net` 镜像。
+
+- **本地筛选，零上报**：生效时间窗（`starts_at` / `expires_at`）、版本范围（`target.min_version` / `target.max_version`）和更新通道（`target.channels`：`stable` / `prerelease`）全部由网关在本地匹配，不会向远端上传任何本机版本、账号或用量信息。
+- **普通公告与强提醒**：
+  - 普通公告按 `id@revision` 记录在浏览器 `localStorage` 中，每个版本只自动弹出一次；需要重新触达时递增 `revision`（`localStorage` 与 `sessionStorage` 各自最多保留最近 100 条公告键 `id@revision`）。
+  - 强提醒公告（`urgent: true`）不可通过点击遮罩或按 `Esc` 关闭，确认按钮以及弹窗内的 `route` / `open_update` 操作按钮均需等待 3 秒倒计时后才可点击（多条强提醒间切换会各自保留倒计时状态）；默认仅在当前浏览器会话（`sessionStorage`）内静默，勾选「不再自动弹出此公告」后才持久化静音。
+- **弹窗仲裁优先级**：访问密钥锁屏 > 一键更新进度 / 手动版本与更新弹窗 / 添加账号 / 命令面板 > 自动公告 > 本次更新 / 有新版本。
+- **回看与手动操作**：顶栏喇叭按钮（有未读时按最高级别显示角标圆点：通知蓝 / 提醒橙 / 紧急红）及全局命令面板（`⌘K` / `Ctrl+K`）中的「系统公告」均可随时打开公告中心，支持手动「立即检查」和「全部标为已读」。
+- **排版与安全动作**：正文支持轻量 Markdown（`#`–`######` 标题且渲染层级低于弹窗/卡片标题、段落、列表、引用、含缩进/`~`/更长围栏的围栏代码块、加粗、行内代码与 `https://` 链接，加粗内可嵌套行内代码与链接），禁止原始 HTML、脚本与非 `https:` 外链；底部动作按钮最多保留 3 个，仅支持 `url`（`https://` 外链）、站内 `route`（仅允许白名单路径：`/accounts`、`/proxies`、`/models`、`/keys`、`/usage`、`/requests`、`/packages`、`/credits`、`/taskscenter`、`/config`、`/logs`，其中 `/config` 的 `tab` 仅支持 `service`、`schedule`、`pool`、`upstream`、`logs`）与 `open_update`（打开更新弹窗）。
+- **关闭方式**：在「配置 → 服务 → 接收官方公告」中关闭（对应配置 `panel.announcements: false`，热生效），保存后立即停止联网拉取、不再自动弹窗或显示未读角标，顶栏喇叭按钮与命令面板入口仍保留以便查看关闭状态并跳转设置。
+
+### `docs/announcements.json` 维护示例
+
+```json
+{
+  "schema_version": 1,
+  "announcements": [
+    {
+      "id": "2026-04-maintenance",
+      "revision": 1,
+      "title": "版本升级提示",
+      "level": "info",
+      "urgent": false,
+      "pinned": false,
+      "summary": "建议升级至最新版以获取稳定性修复。",
+      "body": "## 变更说明\n\n- 支持 **ETag** 增量拉取\n- 详情见 [发布页](https://github.com/yreidev/workbuddy2api-panel/releases)",
+      "published_at": "2026-04-01T00:00:00Z",
+      "starts_at": "2026-04-01T00:00:00Z",
+      "expires_at": "2026-05-01T00:00:00Z",
+      "target": {
+        "min_version": "1.0.0",
+        "max_version": "2.0.0",
+        "channels": ["stable"]
+      },
+      "actions": [
+        { "label": "查看更新", "kind": "open_update", "primary": true },
+        { "label": "前往配置", "kind": "route", "target": "/config?tab=service" }
+      ]
+    }
+  ]
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `schema_version` | 固定为 `1`（顶层字段）；同级须显式包含 `announcements` 数组（缺失或 `null` 会被拒绝），单份文件最多保留 100 条有效公告 |
+| `id` | 公告唯一标识（非空，长度不超过 128 字节，不含空白或控制字符） |
+| `revision` | 修订号（正整数，省略或 `0` 时默认 `1`，拒绝负数及 `> 2^53-1` 的值）；递增后已读浏览器会重新自动弹出 |
+| `title` | 公告标题（非空，不超过 200 字符） |
+| `level` | 级别：`info`（默认）/ `warning` / `danger` |
+| `urgent` | 可选，布尔值；`true` 启用强提醒规则 |
+| `pinned` | 可选，布尔值；排序优先级为 `urgent` > `pinned` > `level`（`danger` > `warning` > `info`）> `published_at` 降序 > `id` 升序 > `revision` 降序 |
+| `summary` / `body` | 可选，摘要与轻量 Markdown 正文 |
+| `published_at` | 可选，发布时间（RFC 3339），用于同级排序 |
+| `starts_at` / `expires_at` | 可选，生效与过期时间（RFC 3339，过期须晚于生效），按半开区间 `[starts_at, expires_at)` 生效 |
+| `target` | 可选，本地定向条件对象：含 `min_version`、`max_version`（闭区间，严格 SemVer，不含前导 `v` 与 `+build` 元数据；宿主版本非 SemVer 时隐藏带版本定向的公告）与 `channels`（`stable` / `prerelease`；`[]` 表示全部通道）。`/panel/api/announcements` 响应会剥离 `target` |
+| `actions` | 可选，操作按钮列表（最多保留 3 个有效项）：含 `label`、`kind`（`url` / `route` / `open_update`）、`target`（`url` 仅限 `https://` 且禁止 userinfo 与反斜杠；`route` 为白名单站内路径且禁止 `#` 片段、`/config` 重复 `tab` 及非法查询串；`open_update` 忽略 `target`）、`primary`（多个为 `true` 时均以柔和强调样式渲染） |
+
 ## 面板接口
 
 面板的所有操作都是 `/panel/api/*` 接口，与页面使用同一个 Bearer 鉴权，可以直接写脚本调用：
@@ -120,12 +181,13 @@ IP 属于个人信息，所以由 `logging.request_client_info` 控制，默认�
 | 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `pause` · `resume` · `disable` · `remove`<br>`POST accounts/{uid}/note`（`{"note":"…"}`，去掉首尾空白后最多 40 个字、不能有换行，空串清除；总览的账号带 `note`）<br>`POST accounts/{uid}/blocked_models`（`{"models":["gpt-*",…]}`，整份替换这个号不接的模型：去掉的解除，新加的算手动加的；模型名不带域前缀、不能有空格、一项最长 128 个字符、最多 100 项；返回 `{"ok":true,"blocked_models":[{"model","auto","reason","at"}]}`，总览的账号带同样的 `blocked_models`）<br>`POST accounts/{uid}/groups`（`{"groups":["分组 id",…]}`，整份替换这个号所在的分组；有不存在的分组回 400）· `POST accounts/{uid}/priority`（`{"priority":0}`，-99～99，越小越先用；总览的账号带 `groups`（没分组时没有）和 `priority`）<br>`POST accounts/{uid}/liveness`（测活，等测完再返回 `{"result":…,"reply":"上游回复"}`；可带 `{"model":"…"}`，不带 = 自动挑最便宜的；挑不出模型回 422；总览的账号带 `last_liveness`）<br>`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` · `liveness_all`（全部测活，后台跑，可带 `{"model":"…"}`，不带 = 按各号自动挑最便宜；返回要测的号数 `total` 及指定时的 `model`；已有一批在跑回 409）<br>`POST accounts/export`（`{"uids":[…]}`，返回 `{"accounts":[…]}`，每项与 `auths/workbuddy-<uid>.json` 同形，绑了代理的号另带 `proxy_url`；有 uid 不在池里时整单 404）<br>`POST accounts/batch`（`{"action":"revive|disable|pause|resume|remove|liveness|block_models|unblock_models|join_group|leave_group|priority","uids":[…]}`，`block_models` / `unblock_models` 另带 `"models":[…]`，把这些模型加进、删出每个号不接的模型名单（删的时候上游拒绝后自动加的也删，按名字一字不差地删）；`join_group` / `leave_group` 另带 `"group":"分组 id"`，把号加进、退出这个分组（已经在里面、本来不在的不动，分组不存在回 400）；`priority` 另带 `"priority":0`（-99～99）；逐号执行，一个号失败不影响其余的号，返回 `{"ok":成功个数,"failed":[{"uid","error"}],"file_errors":[{"uid","error"}]}`，`file_errors` 是移除了但凭证文件没删掉的号；`liveness` 可另带 `"model":"…"`（不带 = 按各号自动挑最便宜），在后台测选中的号（人工禁用的也测，被代理池拦着的跳过），返回 `{"started":true,"total":要测的号数}`（指定模型时另带 `"model"`），已有一批在跑回 409） |
 | 任务 | `GET accounts/{uid}/tasks`<br>`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`<br>`POST tasks/scan_all` · `tasks/run_queue` |
 | 积分补偿 | `GET compensation`（逐账号查询官方状态，含已禁用账号，带 `disabled` 标记）<br>`POST accounts/{uid}/compensation/claim` · `POST compensation/claim_all`（先查状态再领取，已禁用账号只查不领；批量结果逐账号返回） |
-| 添加账号 | `POST login/start`（`{"realm":"cn"}`，用了代理池时可带 `pool`：空 = 这个域的默认池，`-` = 不绑，其余是池 ID；池里没有可用的空位回 400）· `GET login/poll`（登录完成时另带 `proxy`：号的代理情况，`proxy_kept`：号原来就在池里、沿用了原来的绑定）· `GET login/regions` · `POST import`（multipart 字段 `file`，用了代理池时可加 `proxy_pool`，取值同 `pool`；网关凭证与 cockpit tools 格式逐项自动识别，单个对象或数组都行；旧路径 `import/cockpit` 仍可用） |
+| 添加账号 | `GET device_token`（外部设备令牌 `X-Device-Token` 的脱敏健康状态，含 `mode`、`source`、`stale`、`active_accounts`、脱敏前缀与更新时间，绝不返回完整正文）· `POST device_token/refresh`（清除文件读取缓存并淘汰过期推送项，返回最新脱敏状态）· `PUT device_token` / `PUT accounts/{uid}/device_token`（`{"token":"…","ttl_seconds":600}`，鉴权推送全局或按号外部令牌，仅驻留内存、可选 0～86400 秒 TTL，绝不回显原文）· `DELETE device_token`（`?all=1` 一并清空按号项）/ `DELETE accounts/{uid}/device_token` · `POST login/start`（`{"realm":"cn"}`，用了代理池时可带 `pool`：空 = 这个域的默认池，`-` = 不绑，其余是池 ID；池里没有可用的空位回 400）· `GET login/poll`（登录完成时另带 `proxy`：号的代理情况，`proxy_kept`：号原来就在池里、沿用了原来的绑定）· `GET login/regions` · `POST import`（multipart 字段 `file`，用了代理池时可加 `proxy_pool`，取值同 `pool`；网关凭证与 cockpit tools 格式逐项自动识别，单个对象或数组都行；旧路径 `import/cockpit` 仍可用） |
 | 代理 | 没装代理池时都回 501；字段与规则见[按号代理与代理池](proxy.md)。总览另带 `proxy_blocked`（被代理拦着的号数，不算进 `cooling`）和 `proxies`（代理池摘要），每个账号带 `proxy_blocked`（被拦的原因）<br>`GET proxies`（`view`：池、代理、设置、警告、没绑代理的号的出口；`accounts`：每个号的代理情况。地址里的密码打了码）<br>`POST proxies/preview`（`{"text":"…","scheme":"http"}`，`scheme` 支持 `http` / `socks5` / `socks5h`，返回每一行的解析结果，不改东西）· `POST proxies/import`（再加 `pool`、`expires_at`，返回加进来的 `added`）· `GET proxies/export`（纯文本，带密码）<br>`POST proxies/{id}`（`name` / `url` / `pool` / `expires_at` / `clear_expiry`）· `POST proxies/{id}/test`（测完才返回）· `POST proxies/test_all`（后台测，返回个数 `total`）· `POST proxies/scheme`（`{"ids":[…],"scheme":"socks5|socks5h"}`，批量切换选中 SOCKS5 代理的解析方式并立即重测，保留原密码；切换后与已有代理冲突时整批撤回并回 400）· `POST proxies/delete`（`{"ids":[…]}`）· `POST proxies/delete_unavailable` · `POST proxies/settings`（整份提交，返回生效的 `settings`）<br>`POST proxies/bind`（`{"uids":[…]}` 再加 `pool`（池 ID）、`proxy`（代理 ID）或 `unbind: true` 其中一个，逐个返回结果）<br>`POST proxy_pools`（`name` / `max_per_proxy` / `default_cn` / `default_global` / `adopt_unbound`，返回 `id`）· `POST proxy_pools/{id}`（修改，字段同上）· `POST proxy_pools/{id}/delete`（池里还有代理时回 400）· `POST proxy_pools/{id}/rebalance`（返回换了代理的号数 `moved`） |
 | 账号分组 | `GET groups`（`groups`：每个分组的 `id` / `name` / `note` / `blocked_models` / `created_at`，组里几个号 `accounts`，限定了它的密钥名 `keys`）<br>`POST groups`（`{"name":"…","note":"…","blocked_models":["…"]}`，名字去掉首尾空白后 1～20 个字、备注最多 100 个字，都不能有换行；`blocked_models` 可选，每项最长 128 个字符、不能有空白字符、最多 100 项，支持裸名 `*` 通配或带已注册渠道前缀通配；重名（不区分大小写）回 409；返回 `group`）· `POST groups/{id}`（改名字、备注及可选的 `blocked_models`：未传 `blocked_models` 时保留已有规则，传 `[]` 清空）· `POST groups/{id}/delete`（还有密钥限定着它时回 409 并列出密钥名；删了组里的号退出这个组） |
 | 客户端密钥 | `GET keys`（`keys` 带原文和今天、累计用量；`admin_key_set`：设没设 `api_key`；`admin_usage`：管理员密钥今天与累计的时序账本聚合；`required`：`/v1/*` 是否必须带密钥）<br>`POST keys`（新建，字段 `name` / `note` / `enabled` / `expires_at`（RFC 3339 或 `null`）/ `daily_limit` / `total_limit`（`requests` / `tokens` / `credits`，不填 = 不限）/ `models` / `groups`（只用这些账号分组里的号，空 = 不限；有不存在的分组回 400））· `POST keys/{id}`（修改，整份提交）· `POST keys/{id}/regenerate` · `POST keys/{id}/delete` |
 | 写入 | `POST config`（校验 → 落盘 → 热应用，返回需重启的字段）· `POST usage/save`（立即保存用量，写入失败返回 HTTP 500，待写数据保留并由后台重试）· `POST log_storage/{kind}/clear`（清空一类日志留存，`kind` = `requests` / `task` / `system` / `usage` / `credit`；文件全删，含今天正在写的） |
 | 更新 | `POST version/check`（立即检查更新，返回同 `version`；30 秒内重复调用直接返回上次结果）<br>`POST version/channel`（`{"channel":"stable"|"prerelease"}`，轻量切换更新通道并持久化，返回最新 `version` 视图，不触发全量配置热应用）<br>`POST update`（`{"version":"x.y.z"}`，必须是检查到的、比本机新的版本；在后台下载校验后重启，进度看 `version` 返回的 `self_update`）<br>`POST update/rollback`（删掉面板安装的版本；正在运行它时重启回程序自带的版本） |
+| 公告 | `GET announcements`（返回 `enabled`、命中的 `items`、`source`、`checked_at`、`check_error`）<br>`POST announcements/check`（立即检查一次远端公告并返回同形结果；15 秒内重复调用直接返回缓存，已关闭时回 400） |
 
 ## 安全
 
