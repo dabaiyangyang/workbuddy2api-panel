@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/debuglog"
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/logarchive"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
@@ -265,6 +266,23 @@ func TestSaveConfig(t *testing.T) {
 		var m map[string]any
 		if err := json.Unmarshal(raw, &m); err != nil || m["api_key"] != "k2" {
 			t.Fatalf("落盘文件应可解析: %s err=%v", raw, err)
+		}
+	})
+
+	t.Run("调试模式保存即生效", func(t *testing.T) {
+		path, live, p, up, sch := newRig(t, base)
+		t.Cleanup(func() { debuglog.Set(false) })
+		if _, err := saveConfig([]byte(`{"debug":true}`), path, live, p, up, sch, logStores{}); err != nil {
+			t.Fatal(err)
+		}
+		if !debuglog.Enabled() {
+			t.Fatal("debug=true 保存后调试模式应立刻打开")
+		}
+		if _, err := saveConfig([]byte(`{"debug":false}`), path, live, p, up, sch, logStores{}); err != nil {
+			t.Fatal(err)
+		}
+		if debuglog.Enabled() {
+			t.Fatal("debug=false 保存后调试模式应立刻关闭")
 		}
 	})
 
@@ -766,5 +784,28 @@ func TestRefreshEnterpriseCatalogsLoop(t *testing.T) {
 	}
 	if _, ok := up.AccountCatalogFetched("ent1"); !ok {
 		t.Fatal("首轮应拉到企业号目录")
+	}
+}
+
+func TestEnvUpstreamGzip(t *testing.T) {
+	cases := []struct {
+		val  string
+		want bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"off", false},
+		{"1", true},
+		{"true", true},
+		{"on", true},
+		{"yes", true},
+		{" ON ", true},
+	}
+	for _, tc := range cases {
+		t.Setenv("WB2A_UPSTREAM_GZIP", tc.val)
+		if got := envUpstreamGzip(); got != tc.want {
+			t.Errorf("WB2A_UPSTREAM_GZIP=%q: got %v want %v", tc.val, got, tc.want)
+		}
 	}
 }

@@ -6,7 +6,7 @@
 
 **把腾讯 WorkBuddy 账号变成 OpenAI 兼容 API，Claude Code、Codex 直接接入，出站请求照官方客户端逐项对齐**
 
-Claude Code / Codex 直连 · 模型路由 · 请求头对齐官方桌面端 5.13.1 · 主备入口与 HTTPDNS 自动切换 · 国内 / 国际双域合池 · 企业号用上 Claude · 积分任务全自动 · 面板一键更新
+Claude Code / Codex 直连 · 模型路由 · 请求头对齐官方桌面端 5.13.2 / 5.13.4 · 主备入口与 HTTPDNS 自动切换 · 国内 / 国际双域合池 · 企业号用上 Claude · 积分任务全自动 · 面板一键更新
 
 [![构建](https://img.shields.io/github/actions/workflow/status/yreidev/workbuddy2api-panel/main-release.yml?branch=main&style=flat-square&label=build)](https://github.com/yreidev/workbuddy2api-panel/actions/workflows/main-release.yml)
 [![版本](https://img.shields.io/github/v/release/yreidev/workbuddy2api-panel?style=flat-square&label=release)](https://github.com/yreidev/workbuddy2api-panel/releases/latest)
@@ -38,7 +38,7 @@ GitHub 上叫 workbuddy2api-panel 的仓库有好几个。本仓库是在原版 
 | | 本仓库 | 原版 |
 |---|---|---|
 | **Claude Code / Codex** | 原生提供 Anthropic Messages（`/v1/messages`）和 Responses（`/v1/responses`），填地址和密钥就能用；模型路由把它们的默认模型名改到上游模型，客户端不用配模型；Claude Code 自带的 WebSearch 直接能用，Codex 接网关的 MCP 服务器也能联网搜索 | 对话只有 `/v1/chat/completions`；联网搜索只有给 DSH 这类客户端调的 `/v1/search/messages` |
-| **出站请求** | 照官方桌面端安装包（国内版 5.13.1、国际版 5.12.5）对齐 UA、请求头、会话 id、链路头和 TLS；新增平台使用各自的官方运行时握手样本，每一项的依据和还没对齐的地方都写在[官方客户端对照](docs/official-client.md) | UA 停在 WorkBuddy 5.5.4，还带着官方已经不发的 Origin、Referer 等旧请求头 |
+| **出站请求** | 照官方桌面端安装包（国内版 5.13.2、国际版 5.13.4）对齐 UA、请求头、会话 id、链路头和 TLS；新增平台使用各自的官方运行时握手样本，每一项的依据和还没对齐的地方都写在[官方客户端对照](docs/official-client.md) | UA 停在 WorkBuddy 5.5.4，还带着官方已经不发的 Origin、Referer 等旧请求头 |
 | **网络容错** | 主入口出错切备用入口，DNS 失败或网关错误换 HTTPDNS 候选 IP，按入口熔断，规则照官方 | 单一入口，没有失败切换 |
 | **对话隐私** | 默认告诉上游不许拿你的对话做模型优化（`X-Private-Data`），面板里可改 | 不发 |
 | **企业号** | 用官方企业目录接口按账号拉模型，企业开通的 Claude 等模型只派给有它的号 | 所有企业号探测同一个旧端点 |
@@ -242,7 +242,7 @@ flowchart LR
 | [Web 管理面板](docs/panel.md) | 各视图功能、时间范围、调用来源、更新提醒与一键更新、面板接口、安全响应头 |
 | [API 参考](docs/api.md) | 对外端点、Claude Code 与 Codex 入口、模型名与模型路由、健康检查、请求日志、上游接口 |
 | [官方客户端对照](docs/official-client.md) | 出站请求按官方桌面端对齐的依据、未对齐项、官方升级后怎么核对 |
-| [多平台上游（实验）](docs/multi-platform.md) | TraeWork／Trae Code／Qoder 账号、授权、上游范围、代理、用量与迁移边界 |
+| [多平台上游（实验）](docs/multi-platform.md) | TraeWork／Trae Code／Qoder／商汤小浣熊实验接入与维护边界（主线聚焦 WorkBuddy，暂不新增平台，已有平台低优先级维护） |
 | [同类产品与多平台接入调研](docs/competitor-research.md) | 90 仓库初筛、重点网关与平台适配源码、官方认证与额度来源、多平台设计建议 |
 | [安全与合规](docs/security.md) | 凭证保管、网络暴露、日志敏感度、使用边界 |
 | [常见问题](docs/faq.md) | 权限报错、6004 限额、内容审核误拦、账号恢复等 |

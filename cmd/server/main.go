@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	wb2api "github.com/yreidev/workbuddy2api-panel"
 	"github.com/yreidev/workbuddy2api-panel/internal/apikeys"
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/debuglog"
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/logarchive"
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
@@ -47,7 +49,7 @@ import (
 // appVersion 网关版本，按语义化版本独立编号（不带 v）：有使用者看得到的改动就在推送前升版本号，
 // 并在 docs/CHANGELOG.md 顶部写好这一版的条目（测试会核对两者一致）；推送到 main 后 CI 自动打
 // vX.Y.Z 标签、建 Release、给镜像打版本标签。规则见 docs/releasing.md。
-const appVersion = "1.16.0"
+const appVersion = "1.16.2-beta.3"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -90,6 +92,12 @@ func main() {
 	cfg, err := loadOrInitConfig(*cfgPath)
 	if err != nil {
 		fatalf("load config: %v", err)
+	}
+	// 调试模式：打开后额外输出 DEBUG: 诊断日志（见 internal/debuglog）。只打时序、计数、
+	// 状态与取消来源，不打印提示词、响应正文、请求头与令牌。
+	debuglog.Set(cfg.Debug)
+	if cfg.Debug {
+		log.Printf("调试模式已开启（debug / WB2A_DEBUG）：额外输出 DEBUG: 诊断日志（不含提示词、响应正文与令牌）")
 	}
 	// 出站 DNS：没有 /etc/resolv.conf 的环境里 Go 的解析器会退回问本机 53 端口，查什么都失败。
 	// 配了 dns_servers / WB2A_DNS 就让整个进程只问它们；发出任何请求之前换。
@@ -228,6 +236,7 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
 	up.ModelOptimization.Store(cfg.Upstream.ModelOptimization)
+	up.UpstreamGzip.Store(envUpstreamGzip())
 	// global realm 路由（config global 段）：上游侧开关（第一道闸）+ base 覆盖；
 	// auth 侧开关（auth.SetGlobalEnabled）是第二道闸，两者同 config global.enabled。
 	up.GlobalEnabled = cfg.Global.Enabled
@@ -820,6 +829,7 @@ var renameConfig = os.Rename
 //
 // 热生效范围（设计取舍）：
 //   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints / pool.cross_realm / panel.update_check / panel.update_channel / model_routes / models.hidden → livecfg 快照
+//   - debug → debuglog.Set（调试模式开关，保存即生效）
 //   - features.sanitize_blacklist_fingerprints / upstream.model_optimization → upstream.Client 的 atomic 开关
 //   - pool.* → pool.SetBreaker/SetMaxInFlight/SetMaxRPM/SetMaxTPM/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor/SetRestrictionWave
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
@@ -884,6 +894,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		HiddenModels:         livecfg.NormalizeHiddenModels(runtimeCfg.Models.Hidden),
 		ChannelBlocked:       livecfg.NormalizeChannelBlocked(runtimeCfg.Models.Blocked),
 	})
+	// 调试模式热生效：面板「配置 → 服务 → 调试模式」保存即开关（见 internal/debuglog）。
+	debuglog.Set(runtimeCfg.Debug)
 	up.SanitizeFingerprints.Store(runtimeCfg.Features.SanitizeBlacklistFingerprints)
 	up.ModelOptimization.Store(runtimeCfg.Upstream.ModelOptimization)
 	upstream.SetTLSMimic(runtimeCfg.Upstream.TLSFingerprint) // TLS 指纹伪装开关（atomic，新建连接起用）
@@ -1100,4 +1112,15 @@ func mergedJSON(m map[string]any) []byte {
 		return []byte("{}")
 	}
 	return b
+}
+
+// envUpstreamGzip 出站 chat 请求体 gzip 压缩开关：WB2A_UPSTREAM_GZIP=1/true/on 开启（默认关）。
+// 官方内置 CLI 的 RequestBodyGzip 自 5.9.3 起默认开启、上游接受 gzip 请求体；这是灰度验证用的
+// 环境变量开关，不走 config.json（面板无需暴露）。
+func envUpstreamGzip() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WB2A_UPSTREAM_GZIP"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
 }
