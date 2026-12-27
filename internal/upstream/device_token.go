@@ -10,7 +10,7 @@
 //  2. 按号目录（upstream.device_token_file 指向目录）：
 //     按 <dir>/<uid>.txt（兼容无后缀 <dir>/<uid>）5 秒热读，缺号直接返回空、绝不跨号回退；
 //  3. 单文件（upstream.device_token_file 指向普通文件）：
-//     5 秒热读缓存，上限 4096 字节，适合外部定时原子更新。
+//     5 秒热读缓存，上限 64 KiB，适合外部定时原子更新。
 package upstream
 
 import (
@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
 
 var (
@@ -37,8 +39,8 @@ var (
 var deviceTokenFileTTL = 5 * time.Second
 
 const (
-	// deviceTokenFileMaxLen 单个设备令牌最大字节数（4 KiB），超过视为异常内容拒绝注入。
-	deviceTokenFileMaxLen = 4096
+	// deviceTokenFileMaxLen 单个设备令牌最大字节数（64 KiB），兼容含完整特征块的长令牌，超过视为异常内容拒绝注入。
+	deviceTokenFileMaxLen = 64 << 10
 	// deviceTokenStaleAfter 动态来源超过此时长未更新时，状态接口标记 stale=true 提示外部刷新。
 	deviceTokenStaleAfter = 5 * time.Minute
 	// deviceTokenMaxPushTTL 推送令牌允许设置的最大硬过期时长（24 小时）。
@@ -111,7 +113,7 @@ func SanitizeDeviceTokenUID(uid string) string {
 	return uid
 }
 
-// ValidateDeviceToken 校验外部输入的设备令牌：去首尾空白，非空、不超过 4096 字节且不含任何 ASCII 控制字符。
+// ValidateDeviceToken 校验外部输入的设备令牌：去首尾空白，非空、不超过 64 KiB 且不含任何 ASCII 控制字符。
 func ValidateDeviceToken(tok string) (string, error) {
 	tok = strings.TrimSpace(tok)
 	if tok == "" {
@@ -408,6 +410,28 @@ func (c *Client) resolvePushedDeviceToken(uid string) (perAccountTok, globalTok 
 	return perAccountTok, globalTok, hasPerAccount
 }
 
+// SetDeviceTokenFile 热更新外部设备令牌路径（单文件或按号目录），同步清空文件读取缓存。
+func (c *Client) SetDeviceTokenFile(path string) {
+	if c == nil {
+		return
+	}
+	c.dtPushMu.Lock()
+	c.DeviceTokenFile = strings.TrimSpace(path)
+	c.dtPushMu.Unlock()
+	invalidateDeviceTokenFileCache()
+}
+
+// deviceTokenFileValue 并发安全地读取当前配置的外部设备令牌路径。
+func (c *Client) deviceTokenFileValue() string {
+	if c == nil {
+		return ""
+	}
+	c.dtPushMu.Lock()
+	p := strings.TrimSpace(c.DeviceTokenFile)
+	c.dtPushMu.Unlock()
+	return p
+}
+
 // DeviceTokenStatus 返回当前外部设备令牌的脱敏健康状态（绝不返回完整令牌原文）。
 func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	if c == nil {
@@ -430,6 +454,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	if hasGlobalPush {
 		globalPush = *c.dtPushGlobal
 	}
+	dtFile := strings.TrimSpace(c.DeviceTokenFile)
 	c.dtPushMu.Unlock()
 
 	if pushCount > 0 {
@@ -447,9 +472,9 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	}
 
 	// 2. 外部目录或单文件。
-	if c.DeviceTokenFile != "" {
-		if isDeviceTokenDir(c.DeviceTokenFile) {
-			count, latestTok, latestMod := inspectDeviceTokenDir(c.DeviceTokenFile)
+	if dtFile != "" {
+		if isDeviceTokenDir(dtFile) {
+			count, latestTok, latestMod := inspectDeviceTokenDir(dtFile)
 			if count > 0 {
 				return DeviceTokenStatus{
 					Mode:           "dir",
@@ -462,7 +487,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 					ActiveAccounts: count,
 				}
 			}
-			if defTok, defMod := readDeviceTokenFileWithInfo(filepath.Join(c.DeviceTokenFile, "default.txt")); defTok != "" {
+			if defTok, defMod := readDeviceTokenFileWithInfo(filepath.Join(dtFile, "default.txt")); defTok != "" {
 				return DeviceTokenStatus{
 					Mode:        "dir",
 					Source:      "file",
@@ -481,7 +506,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 				Hint:   "按号目录已配置，但尚未检测到有效的 <uid>.txt 令牌文件",
 			}
 		}
-		if tok, mod := readDeviceTokenFileWithInfo(c.DeviceTokenFile); tok != "" {
+		if tok, mod := readDeviceTokenFileWithInfo(dtFile); tok != "" {
 			return DeviceTokenStatus{
 				Mode:        "file",
 				Source:      "file",
@@ -520,7 +545,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	}
 
 	hint := "可选：通过 upstream.device_token_file（单文件或按号目录）或面板推送 API 注入外部设备令牌"
-	if c.DeviceTokenFile != "" {
+	if dtFile != "" {
 		hint = "已配置 upstream.device_token_file，但当前文件不存在、为空或格式异常"
 	}
 	return DeviceTokenStatus{
@@ -528,6 +553,147 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 		Source: "none",
 		Ready:  false,
 		Hint:   hint,
+	}
+}
+
+// AccountDeviceTokenStatus 返回单个账号实际命中的 X-Device-Token 脱敏状态（严格对齐 resolveDeviceToken 优先级，
+// 绝不暴露完整令牌原文），供面板账号详情核对某个账号是否已对接供票。
+func (c *Client) AccountDeviceTokenStatus(a *auth.Auth) DeviceTokenStatus {
+	if c == nil {
+		return DeviceTokenStatus{Mode: "none", Source: "none"}
+	}
+	uid := ""
+	acctTok := ""
+	if a != nil {
+		uid = a.UID
+		acctTok = strings.TrimSpace(a.DeviceToken)
+	}
+	now := time.Now()
+	c.dtPushMu.Lock()
+	c.purgeExpiredPushedLocked(now)
+	hasPerPush := len(c.dtPushByUID) > 0
+	var perPush pushedDeviceToken
+	hasPerForUID := false
+	if safe := SanitizeDeviceTokenUID(uid); safe != "" {
+		if ent, ok := c.dtPushByUID[safe]; ok {
+			perPush = ent
+			hasPerForUID = true
+		}
+	}
+	var globalPush pushedDeviceToken
+	hasGlobalPush := c.dtPushGlobal != nil
+	if hasGlobalPush {
+		globalPush = *c.dtPushGlobal
+	}
+	dtFile := strings.TrimSpace(c.DeviceTokenFile)
+	c.dtPushMu.Unlock()
+
+	// 1. 按号 HTTP 推送。
+	if hasPerForUID && perPush.Token != "" {
+		return DeviceTokenStatus{
+			Mode:        "push_per_account",
+			Source:      "push",
+			Ready:       true,
+			Stale:       !perPush.UpdatedAt.IsZero() && now.Sub(perPush.UpdatedAt) > deviceTokenStaleAfter,
+			TokenPrefix: maskDeviceTokenPrefix(perPush.Token),
+			TokenLen:    len(perPush.Token),
+			UpdatedAt:   perPush.UpdatedAt,
+			ExpiresAt:   perPush.ExpiresAt,
+		}
+	}
+
+	// 2. 外部按号目录或单文件。
+	if dtFile != "" {
+		if isDeviceTokenDir(dtFile) {
+			if tok, mod := readDeviceTokenSource(dtFile, uid); tok != "" {
+				return DeviceTokenStatus{
+					Mode:        "dir",
+					Source:      "file",
+					Ready:       true,
+					Stale:       !mod.IsZero() && now.Sub(mod) > deviceTokenStaleAfter,
+					TokenPrefix: maskDeviceTokenPrefix(tok),
+					TokenLen:    len(tok),
+					UpdatedAt:   mod,
+				}
+			}
+			return DeviceTokenStatus{
+				Mode:   "dir",
+				Source: "file",
+				Ready:  false,
+				Hint:   "按号目录模式未检测到该账号的 <uid>.txt（严格隔离，不会回退到其他来源）",
+			}
+		}
+		if tok, mod := readDeviceTokenSource(dtFile, uid); tok != "" {
+			return DeviceTokenStatus{
+				Mode:        "file",
+				Source:      "file",
+				Ready:       true,
+				Stale:       !mod.IsZero() && now.Sub(mod) > deviceTokenStaleAfter,
+				TokenPrefix: maskDeviceTokenPrefix(tok),
+				TokenLen:    len(tok),
+				UpdatedAt:   mod,
+			}
+		}
+	}
+
+	// 3. 全局 HTTP 推送。
+	if hasGlobalPush && globalPush.Token != "" {
+		return DeviceTokenStatus{
+			Mode:        "push_global",
+			Source:      "push",
+			Ready:       true,
+			Stale:       !globalPush.UpdatedAt.IsZero() && now.Sub(globalPush.UpdatedAt) > deviceTokenStaleAfter,
+			TokenPrefix: maskDeviceTokenPrefix(globalPush.Token),
+			TokenLen:    len(globalPush.Token),
+			UpdatedAt:   globalPush.UpdatedAt,
+			ExpiresAt:   globalPush.ExpiresAt,
+		}
+	}
+
+	// 4. 账号凭证文件缓存的 device_token。
+	if acctTok != "" {
+		return DeviceTokenStatus{
+			Mode:        "account_file",
+			Source:      "account",
+			Ready:       true,
+			TokenPrefix: maskDeviceTokenPrefix(acctTok),
+			TokenLen:    len(acctTok),
+			Hint:        "来自账号凭证文件缓存（登录时落盘或手写）；配置外部实时文件或推送 API 后会优先使用实时令牌",
+		}
+	}
+
+	// 5. 静态全局配置兜底（启用按号推送时，已知 uid 不回退静态全局配置）。
+	if tok := strings.TrimSpace(c.DeviceToken); tok != "" && (!hasPerPush || uid == "") {
+		return DeviceTokenStatus{
+			Mode:        "config",
+			Source:      "config",
+			Ready:       true,
+			TokenPrefix: maskDeviceTokenPrefix(tok),
+			TokenLen:    len(tok),
+		}
+	}
+
+	if hasPerPush && uid != "" {
+		return DeviceTokenStatus{
+			Mode:   "push_per_account",
+			Source: "push",
+			Ready:  false,
+			Hint:   "已启用按号推送，但尚未向该账号推送令牌（不会回退到静态全局配置）",
+		}
+	}
+	if dtFile != "" {
+		return DeviceTokenStatus{
+			Mode:   "file",
+			Source: "file",
+			Ready:  false,
+			Hint:   "已配置 upstream.device_token_file，但当前文件不存在、为空或格式异常",
+		}
+	}
+	return DeviceTokenStatus{
+		Mode:   "none",
+		Source: "none",
+		Ready:  false,
+		Hint:   "当前未附带外部设备令牌（国内版调用稳定或国际版账号通常无需配置）",
 	}
 }
 
@@ -540,4 +706,44 @@ func (c *Client) RefreshDeviceToken() DeviceTokenStatus {
 		c.dtPushMu.Unlock()
 	}
 	return c.DeviceTokenStatus()
+}
+
+// loginEnvDeviceToken 读取登录专用环境变量 CODEBUDDY_LOGIN_DEVICE_TOKEN（直传）或
+// CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE（文件路径，64 KiB 上限、拒绝控制字符）。
+// 两者均未设置或格式非法时返回空串，绝不伪造。
+func loginEnvDeviceToken() string {
+	if raw := os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN"); strings.TrimSpace(raw) != "" {
+		if tok, err := ValidateDeviceToken(raw); err == nil {
+			return tok
+		}
+		return ""
+	}
+	if fp := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); fp != "" {
+		tok, _, err := readTrimmedFileWithModTime(fp, deviceTokenFileMaxLen)
+		if err == nil {
+			return tok
+		}
+	}
+	return ""
+}
+
+// LoginDeviceToken 解析 OAuth 登录链路与落盘用的 X-Device-Token（全链路统一 64 KiB 校验上限）：
+//  1. 环境变量 CODEBUDDY_LOGIN_DEVICE_TOKEN / CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE；
+//  2. 若 uid 非空，按账号解析实时源（按号推送 > 按号目录/单文件 > 全局推送 > 全局静态配置）；
+//  3. 回落无账号解析（单文件 / 按号目录 default.txt / 全局推送 / 全局静态配置）。
+//
+// 全部为空或非法时返回空串（调用方不发 X-Device-Token，也不写入空键）。
+func (c *Client) LoginDeviceToken(uid string) string {
+	if tok := loginEnvDeviceToken(); tok != "" {
+		return tok
+	}
+	if c == nil {
+		return ""
+	}
+	if uid != "" {
+		if tok := c.resolveDeviceToken(&auth.Auth{UID: uid}); tok != "" {
+			return tok
+		}
+	}
+	return c.resolveDeviceToken(nil)
 }

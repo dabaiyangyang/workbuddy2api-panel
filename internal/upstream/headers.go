@@ -152,12 +152,12 @@ func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 	if perPush != "" {
 		return perPush
 	}
-	if c != nil && c.DeviceTokenFile != "" {
-		if isDeviceTokenDir(c.DeviceTokenFile) {
-			tok, _ := readDeviceTokenSource(c.DeviceTokenFile, uid)
+	if dtFile := c.deviceTokenFileValue(); dtFile != "" {
+		if isDeviceTokenDir(dtFile) {
+			tok, _ := readDeviceTokenSource(dtFile, uid)
 			return tok
 		}
-		if tok, _ := readDeviceTokenSource(c.DeviceTokenFile, uid); tok != "" {
+		if tok, _ := readDeviceTokenSource(dtFile, uid); tok != "" {
 			return tok
 		}
 	}
@@ -252,6 +252,7 @@ type ChatMeta struct {
 	HarnessStep           *session.HarnessStep // extra_vars.harnessMetadata 当前轮步骤（stepIndex 与上一步消息 id）；nil 按首步 0 处理
 	TraceID               string               // X-Trace-ID：入站透传值，空则回落 conversationRequestID
 	ClientSendTime        int64                // baggage 里的 workbuddy.client_send_time（Unix 毫秒）；<=0 时由 ChatHeaders 取当前时刻
+	PromptCacheKey        string               // 客户端显式携带 prompt_cache_key 时的按账号隔离值；空表示不改写原字段
 	ExpertID              string               // X-Expert-Id：专家对话的专家 id；空 = 普通对话，不发
 	ExpertTeamTask        bool                 // X-Expert-Team-Task：专家团（市场 expert_type=team）为 true，只和 ExpertID 一起发
 	Protected             bool                 // X-Moderation-Type: ["protected"]：云端 / 付费专家的对话才发（见 MarketExpert.Protected）

@@ -106,6 +106,15 @@ export const CONFIG_TABS: ConfigTab[] = [
         ],
       },
       {
+        title: '桌面端会话心跳',
+        fields: [
+          toggle('session_heartbeat_enabled', ['schedule', 'session_heartbeat_enabled'], '会话上报与心跳',
+            '登录或重登后发一次 sessions/report，并周期发送 sessions/heartbeat 对齐官方 5.13.x 在线会话；不轮换 refreshToken，也不能替代外部 X-Device-Token'),
+          num('session_heartbeat_minutes', ['schedule', 'session_heartbeat_minutes'], '心跳间隔（分钟）', '30',
+            { min: 1, hint: '默认 30 分钟；若上游返回 next_heartbeat_seconds 则按服务端建议夹逼在 10 秒–60 分钟内' }),
+        ],
+      },
+      {
         title: '任务间隔与随机抖动',
         fields: [
           duration('task_slot_jitter', ['schedule', 'task_slot_jitter'], '任务启动随机延迟上限', '5m',
@@ -238,6 +247,15 @@ export const CONFIG_TABS: ConfigTab[] = [
             ],
           },
           { name: 'prompt_file', path: ['prompt', 'file'], label: '提示词文件路径', kind: 'text', placeholder: '留空 = 内置默认提示词', restart: true, clearable: true },
+          {
+            name: 'device_token_file',
+            path: ['upstream', 'device_token_file'],
+            label: '外部设备令牌路径',
+            kind: 'text',
+            placeholder: '留空 = 不读外部文件（填文件为单文件模式，填目录为按号 <uid>.txt 模式）',
+            hint: '每 5 秒热读（单文件上限 64 KiB），保存即生效；Docker 请只读挂载父目录。也可用面板推送 API 免改文件接入',
+            clearable: true,
+          },
           toggle('sanitize_blacklist_fingerprints', ['features', 'sanitize_blacklist_fingerprints'], '出站请求指纹脱敏'),
           toggle('model_optimization', ['upstream', 'model_optimization'], '允许上游用对话做模型优化',
             '关闭时每条对话都声明不允许（X-Private-Data: true），和官方桌面端默认一样；打开等于在桌面端打开「模型优化」：个人号允许，企业号仍不允许'),

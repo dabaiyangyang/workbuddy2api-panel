@@ -49,7 +49,7 @@ import (
 // appVersion 网关版本，按语义化版本独立编号（不带 v）：有使用者看得到的改动就在推送前升版本号，
 // 并在 docs/CHANGELOG.md 顶部写好这一版的条目（测试会核对两者一致）；推送到 main 后 CI 自动打
 // vX.Y.Z 标签、建 Release、给镜像打版本标签。规则见 docs/releasing.md。
-const appVersion = "1.16.2-beta.6"
+const appVersion = "1.16.2-beta.12"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -329,6 +329,12 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	if !cfg.Schedule.LivenessEnabled {
 		log.Printf("定时测活已禁用（schedule.liveness_enabled=false）")
 	}
+	switch {
+	case !cfg.Schedule.SessionHeartbeatEnabled:
+		log.Printf("桌面端会话心跳已禁用（schedule.session_heartbeat_enabled=false）")
+	case cfg.SessionHeartbeatInterval > 0:
+		log.Printf("桌面端会话心跳：每 %s（遵循上游 next_heartbeat_seconds，登录后自动上报）", cfg.SessionHeartbeatInterval)
+	}
 	switch cfg.Pool.CrossRealm {
 	case livecfg.CrossRealmMerge:
 		log.Printf("跨域负载均衡：合池（pool.cross_realm=merge），不带前缀的模型名在国内版 + 国际版合池选号")
@@ -503,22 +509,23 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
-		Providers:    providerManager,
-		Pool:         p,
-		Upstream:     up,
-		APIKey:       cfg.APIKey,
-		Keys:         keys,
-		Session:      sessRouter,
-		StickyCount:  sessCount,
-		ProxyName:    proxyReg.ProxyName,
-		RedisMode:    redisMode,
-		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
-		Live:         live,
-		Usage:        rec,
-		RequestLog:   requestLog,
-		PromptMode:   cfg.Prompt.Mode,
-		PromptText:   cfg.PromptText,
+		Providers:     providerManager,
+		Pool:          p,
+		Upstream:      up,
+		APIKey:        cfg.APIKey,
+		Keys:          keys,
+		Session:       sessRouter,
+		StickyCount:   sessCount,
+		ProxyName:     proxyReg.ProxyName,
+		RedisMode:     redisMode,
+		SoftCooldown:  cfg.SoftRateDur,
+		Panel:         pn,
+		Live:          live,
+		Usage:         rec,
+		RequestLog:    requestLog,
+		OnSessionDead: sch.ProbeSessionStatusAsync,
+		PromptMode:    cfg.Prompt.Mode,
+		PromptText:    cfg.PromptText,
 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
 		// 裸用/测试路径拿到同一缺省值。
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
@@ -555,6 +562,7 @@ func run(ctx context.Context, cfg *Config, cfgPath string, upd *selfupdate.Updat
 	go proxyReg.Run(ctx)
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
 	sch.StartLiveness(ctx, cfg.LivenessInterval)
+	sch.StartSessionHeartbeat(ctx, cfg.SessionHeartbeatInterval)
 	pn.StartUpdateCheck(ctx)
 	pn.StartAnnouncementCheck(ctx)
 
@@ -903,7 +911,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	debuglog.Set(runtimeCfg.Debug)
 	up.SanitizeFingerprints.Store(runtimeCfg.Features.SanitizeBlacklistFingerprints)
 	up.ModelOptimization.Store(runtimeCfg.Upstream.ModelOptimization)
-	upstream.SetTLSMimic(runtimeCfg.Upstream.TLSFingerprint) // TLS 指纹伪装开关（atomic，新建连接起用）
+	up.SetDeviceTokenFile(runtimeCfg.Upstream.DeviceTokenFile) // 外部设备令牌路径热生效，保存即清缓存重读
+	upstream.SetTLSMimic(runtimeCfg.Upstream.TLSFingerprint)   // TLS 指纹伪装开关（atomic，新建连接起用）
 	p.SetBreaker(runtimeCfg.Pool.BreakerThreshold, runtimeCfg.BreakerCooldownDur, runtimeCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(runtimeCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(runtimeCfg.Pool.MaxInFlightGlobal)
@@ -929,6 +938,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		!runtimeCfg.Schedule.GrowthEnabled)
 	sch.SetBalanceInterval(runtimeCfg.BalanceRefreshInterval)
 	sch.SetLivenessInterval(runtimeCfg.LivenessInterval)
+	sch.SetSessionHeartbeatInterval(runtimeCfg.SessionHeartbeatInterval)
 	sch.SetIncludeDisabledInTasks(runtimeCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetKeepaliveRenewBefore(runtimeCfg.KeepaliveRenewBeforeDur)
 	sch.SetTaskPacing(scheduler.TaskPacing{

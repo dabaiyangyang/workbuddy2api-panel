@@ -184,6 +184,11 @@ type Config struct {
 		LivenessEnabled bool `json:"liveness_enabled"` // 缺省 true；false = 关闭
 		LivenessMinutes int  `json:"liveness_minutes"` // 缺省 30；<=0 回落 30
 
+		// 桌面端会话上报与心跳：登录后发一次 sessions/report，随后按周期发 sessions/heartbeat
+		// （尊重服务端返回的 next_heartbeat_seconds，10s–3600s）；不轮换 refreshToken。热生效。
+		SessionHeartbeatEnabled bool `json:"session_heartbeat_enabled"` // 缺省 true；false = 关闭
+		SessionHeartbeatMinutes int  `json:"session_heartbeat_minutes"` // 缺省 30；<=0 回落 30
+
 		// KeepaliveRenewBefore 定时保活提前续期窗口（默认 "168h" = 7 天）：定时保活只刷新距过期不足该时长
 		// （或无到期时间）的账号，避免对 30 天有效期的 token 每天强制轮换；"0" = 每次定时保活都全量强制刷新。
 		// 面板手动「全部保活」不受此窗口限制。热生效。
@@ -238,7 +243,7 @@ type Config struct {
 		// 解析按实时源优先：按号推送 API > device_token_file（外部实时文件/按号目录）>
 		// 全局推送 API > 账号文件里的 device_token > 本项。未配置时不发，绝不伪造。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，单文件上限 4096 字节，支持单文件与按号目录 <dir>/<uid>.txt）。
+		// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，单文件上限 64 KiB，支持单文件与按号目录 <dir>/<uid>.txt）。
 		DeviceTokenFile string `json:"device_token_file"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
@@ -333,22 +338,23 @@ type Config struct {
 	} `json:"session_sticky"`
 
 	// 解析后
-	SoftRateDur             time.Duration `json:"-"`
-	SoftRateMaxDur          time.Duration `json:"-"`
-	BreakerCooldownDur      time.Duration `json:"-"`
-	BreakerCooldownMaxD     time.Duration `json:"-"`
-	DegradeCooldownDur      time.Duration `json:"-"`
-	DegradeCooldownMaxD     time.Duration `json:"-"`
-	SessionTTL              time.Duration `json:"-"`
-	SessionGCInterval       time.Duration `json:"-"`
-	BalanceRefreshInterval  time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	LivenessInterval        time.Duration `json:"-"` // 定时测活间隔；0 = 关闭（liveness_enabled=false）
-	KeepaliveRenewBeforeDur time.Duration `json:"-"` // 定时保活提前续期窗口；0 = 每次全量强制刷新
-	TaskSlotJitterDur       time.Duration `json:"-"` // 整点与周期任务随机启动抖动上限
-	TaskKindStaggerDur      time.Duration `json:"-"` // 同槽位多类任务错峰基础间隔
-	TaskAccountDelayDur     time.Duration `json:"-"` // 后台任务账号间基础间隔
-	TaskAccountJitterDur    time.Duration `json:"-"` // 后台任务账号间随机附加间隔上限
-	ExpiringSoonDur         time.Duration `json:"-"`
+	SoftRateDur              time.Duration `json:"-"`
+	SoftRateMaxDur           time.Duration `json:"-"`
+	BreakerCooldownDur       time.Duration `json:"-"`
+	BreakerCooldownMaxD      time.Duration `json:"-"`
+	DegradeCooldownDur       time.Duration `json:"-"`
+	DegradeCooldownMaxD      time.Duration `json:"-"`
+	SessionTTL               time.Duration `json:"-"`
+	SessionGCInterval        time.Duration `json:"-"`
+	BalanceRefreshInterval   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
+	LivenessInterval         time.Duration `json:"-"` // 定时测活间隔；0 = 关闭（liveness_enabled=false）
+	SessionHeartbeatInterval time.Duration `json:"-"` // 桌面端会话心跳间隔；0 = 关闭（session_heartbeat_enabled=false）
+	KeepaliveRenewBeforeDur  time.Duration `json:"-"` // 定时保活提前续期窗口；0 = 每次全量强制刷新
+	TaskSlotJitterDur        time.Duration `json:"-"` // 整点与周期任务随机启动抖动上限
+	TaskKindStaggerDur       time.Duration `json:"-"` // 同槽位多类任务错峰基础间隔
+	TaskAccountDelayDur      time.Duration `json:"-"` // 后台任务账号间基础间隔
+	TaskAccountJitterDur     time.Duration `json:"-"` // 后台任务账号间随机附加间隔上限
+	ExpiringSoonDur          time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// InFlightWaitDur 解析后的排队等空位上限；0 = 不等。
@@ -407,6 +413,8 @@ func Default() *Config {
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Schedule.LivenessEnabled = true
 	c.Schedule.LivenessMinutes = 30
+	c.Schedule.SessionHeartbeatEnabled = true
+	c.Schedule.SessionHeartbeatMinutes = 30
 	c.Schedule.KeepaliveRenewBefore = "168h"
 	c.Schedule.TaskSlotJitter = "5m"
 	c.Schedule.TaskKindStagger = "10s"
@@ -818,6 +826,13 @@ func (c *Config) normalize() error {
 			c.Schedule.LivenessMinutes = 30
 		}
 		c.LivenessInterval = time.Duration(c.Schedule.LivenessMinutes) * time.Minute
+	}
+	// 桌面端会话心跳同理：启用时 minutes<=0 回落默认 30；关闭时 interval 保持 0。
+	if c.Schedule.SessionHeartbeatEnabled {
+		if c.Schedule.SessionHeartbeatMinutes <= 0 {
+			c.Schedule.SessionHeartbeatMinutes = 30
+		}
+		c.SessionHeartbeatInterval = time.Duration(c.Schedule.SessionHeartbeatMinutes) * time.Minute
 	}
 	// 定时保活提前续期窗口与后台任务节流：空值回落默认，"0" 合法表示关闭，负值与非法语法 fail fast。
 	for _, item := range []struct {

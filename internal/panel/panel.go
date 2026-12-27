@@ -177,6 +177,7 @@ const loginTTL = 15 * time.Minute
 
 // loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
 type loginSession struct {
+	target  *auth.Auth // 重新登录绑定原账号，普通添加为 nil
 	created time.Time
 	realm   string              // "cn" / "global"，缺省 cn
 	trace   upstream.LoginTrace // 这次登录的链路（发起授权时生成，轮询、取账号沿用）
@@ -235,9 +236,11 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/device_token/refresh", p.withAuth(p.deviceTokenRefresh))
 	p.mux.HandleFunc("PUT /panel/api/device_token", p.withAuth(p.deviceTokenPush))
 	p.mux.HandleFunc("DELETE /panel/api/device_token", p.withAuth(p.deviceTokenDelete))
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/device_token", p.withAuth(p.accountDeviceTokenStatus))
 	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/device_token", p.withAuth(p.accountDeviceTokenPush))
 	p.mux.HandleFunc("DELETE /panel/api/accounts/{uid}/device_token", p.withAuth(p.accountDeviceTokenDelete))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/relogin", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
 	p.mux.HandleFunc("POST /panel/api/import", p.withAuth(p.importAccounts))
@@ -260,6 +263,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountAction("remove")))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/liveness", p.withAuth(p.accountLiveness))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/session_status", p.withAuth(p.accountSessionStatus))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.withAuth(p.accountTaskAccept))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept_all", p.withAuth(p.taskAcceptAll))
@@ -714,6 +718,43 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
+}
+
+// accountSessionStatus 单号只读探测 GET /v2/plugin/auth/sessions/status，返回服务端会话吊销详情并同步池状态。
+func (p *Panel) accountSessionStatus(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	res, err := p.cfg.Upstream.CheckSessionStatus(r.Context(), a)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "session status: "+err.Error())
+		return
+	}
+	var revoked *pool.SessionRevokedInfo
+	if res.Revoked {
+		info := pool.SessionRevokedInfo{
+			Reason:    res.Reason,
+			Title:     res.Title,
+			Content:   res.Content,
+			RevokedAt: res.RevokedAt,
+			CheckedAt: time.Now().UTC(),
+		}
+		p.cfg.Pool.RecordSessionRevoked(a, info)
+		revoked = &info
+	} else if res.HTTPStatus >= 200 && res.HTTPStatus < 300 {
+		p.cfg.Pool.ClearSessionRevoked(uid)
+	}
+	resp := map[string]any{
+		"ok":     true,
+		"status": res,
+	}
+	if revoked != nil {
+		resp["session_revoked"] = revoked
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---------------------------------------------------------------------------
