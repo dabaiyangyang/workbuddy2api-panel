@@ -235,9 +235,14 @@ func (c *Client) loginHeaders(req *http.Request, realm string, kind loginKind, t
 	if ua := c.daemonUserAgent(realmAuth); ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}
-	c.injectClientIdentity(req, realmAuth)
-	if tok := c.LoginDeviceToken(""); tok != "" {
-		req.Header.Set("X-Device-Token", tok)
+	devTok, devPlat := c.loginDeviceTokenWithMeta(realm, tr.UID)
+	loginPlat := devPlat
+	if loginPlat == "" {
+		loginPlat = c.devicePlatformValue()
+	}
+	c.injectClientIdentityForPlatform(req, realmAuth, loginPlat)
+	if devTok != "" {
+		req.Header.Set("X-Device-Token", devTok)
 	}
 	dt := tr.daemon()
 	switch kind {
@@ -250,7 +255,7 @@ func (c *Client) loginHeaders(req *http.Request, realm string, kind loginKind, t
 		req.Header.Set("X-Custom-Channel-Id", "unknown")
 		if c.attributionClientName() != "SaaS" {
 			devID := loginDeviceID(tr)
-			prof := deviceProfileForSeed(devID)
+			prof := deviceProfileForSeedPlatform(devID, loginPlat)
 			req.Header.Set("X-Device-Id", devID)
 			req.Header.Set("X-Channel-Device-Id", devID)
 			if name := encodeDeviceNameHeader(prof.DeviceName); name != "" {
@@ -438,9 +443,17 @@ func (c *Client) LoginAuthState(realm, proxy string) (LoginAuthState, error) {
 // LoginAuthStateWithDevice 同 LoginAuthState，但允许在原账号重新登录时显式指定既有稳定设备标识
 // （小写 UUID），确保重新登录与后续 sessions/report 沿用同一 X-Device-Id。
 func (c *Client) LoginAuthStateWithDevice(realm, proxy, deviceID string) (LoginAuthState, error) {
+	return c.LoginAuthStateForAccount(realm, proxy, deviceID, "")
+}
+
+// LoginAuthStateForAccount 同 LoginAuthStateWithDevice，额外绑定原账号 UID，
+// 使原账号重新登录的发起授权、轮询令牌与取账号三步均按该 UID 命中按号推送 / 按号目录的
+// X-Device-Token 及对应设备平台画像。
+func (c *Client) LoginAuthStateForAccount(realm, proxy, deviceID, uid string) (LoginAuthState, error) {
 	base, platform, _ := loginEndpoint(realm)
 	tr := NewLoginTrace()
 	tr.Proxy = proxy
+	tr.UID = strings.TrimSpace(uid)
 	if id := strings.ToLower(strings.TrimSpace(deviceID)); isValidDeviceID(id) {
 		tr.DeviceID = id
 	} else {

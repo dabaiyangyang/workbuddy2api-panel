@@ -8,6 +8,127 @@
 
 条目按「新增 / 变更 / 弃用 / 移除 / 修复 / 安全」分组。面板的更新提醒读的就是这份文件，发版规则见[发版与版本号](releasing.md)。
 
+## [1.16.2] - 2026-12-29
+
+正式版汇总自 `1.16.1` 以来的全部用户可见变更（代码与 `1.16.2-rc.1` 一致，向下兼容 `1.16.1` 与此前 `1.16.2-beta.*` / `rc.1`，原有账号凭证、密钥与日志数据原样保留，无数据结构迁移；从 `1.16.1` 正式版直升时面板「本次更新」会自动跳过中间预发布条目）。核心主路径（两域三协议对话、gzip 正文、HTTP/1.1 线序、按号外部设备令牌、桌面端会话上报与心跳、单账号粘性会话上限与单号保底积分覆盖、`/v1/models` 标准 `meta`）已完成真实账号在线回归；部分边界场景（真实连环 `12153` 熔断波、`>2 MiB` 边缘重置、Windows / Wine 外部供票画像、多时点自动分散签到与 Cockpit 客户端实导）的线上实测仍标明「未确认」。Docker 镜像提供 `linux/amd64` 与 `linux/arm64` 双架构（`1.16.2`、`1.16`、`1`、`latest`、`main` 与 `sha-xxxxxxx`）。
+
+### 新增
+
+- **单账号活跃粘性会话数上限与单账号保底积分覆盖**：新增热生效配置 `session_sticky.max_per_account`（默认 `0` 不限，支持环境变量 `WB2A_SESSION_MAX_PER_ACCOUNT`）及单账号持久化覆盖 `max_sticky_sessions`（`null` 跟随全局、`0` 显式不限、`>0` 为独立上限），老会话续用不受阻断，满额账号在新会话分配、回温与换号兜底中均被跳过（高优先级满额自动顺延次优先级），老会话过 TTL 即刻释放名额，全池满额时零上游请求返回 `503`（`code: sticky_session_limit_reached`，附带 `Retry-After`）；同步为积分保底新增单账号持久化覆盖 `credit_floor`（`null` 跟随全局 `pool.credit_floor`、`0` 显式关闭本号保底、`>0` 为本号独立保底，仅对付费模型生效）。管理面板配置页、账号详情抽屉、批量操作菜单及 `/panel/api/accounts/{uid}/{credit_floor,sticky_limit}` 接口同步补齐（已在线上真实账号回归通过，[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)），详见[配置](configuration.md#会话粘性与-redis)、[网关与选号](gateway.md#会话粘性)与[管理面板](panel.md#面板接口)。
+- **对话与联网搜索短窗连续多号 `12153` 止损熔断门**：按「域 + 出口」隔离维护滑动窗口，60 秒内连掉 2 个不同且原先未禁用的账号即暂停向该出口派发 2 分钟（跳过同出口余号，无其他可接出口时零上游请求快速返回 `503 session_dead_circuit_open` 与 `Retry-After`，到期自动恢复或单号测活通过提前解除；真实连环 `12153` 场景在线表现未确认），详见[网关与选号](gateway.md#错误分类与账号处置)与[按号代理与代理池](proxy.md#风控波和-waf-按出口分开算)。
+- **识别大于 2 MiB 边缘连接重置并经只读探针闭环 401**：线上传输正文超过 2 MiB 且首字节前反复重置连接时，单次请求内至多发一次 5 秒超时的轻量只读余额汇总探针确认是否为边缘 `401`，是则转入既有刷新／`12153` 闭环，否则保留诊断日志且不污染前门熔断器与多 IP 重试（真实 `>2 MiB` 边缘重置线上表现未确认，[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[官方客户端对照](official-client.md#刷新令牌)。
+- **面板配置页新增国内版「防风控保守预设」弹窗与参数速查**：一键对比并仅填入草稿（不自动保存），将国内版 `pool.max_rpm` 调为 `6`、`balance_refresh_minutes` 调为 `30`、`keepalive_account_delay` 调为 `3m`、`task_account_delay / jitter` 调为 `15s`、`checkin_on_add` 设为关闭，启用动态外部令牌时同步填入 `device_token_max_age = 5m`（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#国内版防风控保守参数参考)。
+- **后台定时任务账号顺序随机打乱与可选「分散签到」（`schedule.checkin_spread`）**：多类后台定时任务每轮先洗牌账号副本；开启分散签到并设置至少两个不同签到时点后，将 WorkBuddy 个人号随机均分到当天剩余有效时点执行，国内版个人号随签随跑连登管家（补偿失败支持同日后续时点补试），最后一个时点查企业号额度并执行 Trae 国内版签到（多时点真实线上运行表现未确认，[#49](https://github.com/yreidev/workbuddy2api-panel/pull/49)），详见[配置](configuration.md#定时任务)与[签到与连登管家](tasks.md#签到与连登管家)。
+- **保活专用账号间大间隔错峰（`schedule.keepalive_account_delay`）与入池立即签到开关（`schedule.checkin_on_add`）**：大号池可设 `3m`–`5m` 让保活脱离整点槽位异步错峰续期；`checkin_on_add` 默认关闭，交由定时签到错峰执行（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#定时任务)。
+- **WorkBuddy 桌面端会话生命周期对齐与吊销探测**：登录或重登自动发送 `sessions/report`，运行期按 `schedule.session_heartbeat_enabled` / `session_heartbeat_minutes` 定期发送 `sessions/heartbeat`，`12153` 禁用时只读探测 `sessions/status` 并持久化服务端吊销原因；面板账号抽屉新增「会话生命周期」卡片与「探测会话状态」按钮，详见[管理面板](panel.md#视图一览)与[定时任务](tasks.md#定时任务一览)。
+- **外部设备令牌（`X-Device-Token`）中立接入、双平台设备画像与自检体系**：新增面板鉴权推送 API、按号目录／单文件 5 秒热读（全链路 64 KiB 上限，支持 JSON `platform` 声明）、国际版与国内版全局令牌彻底隔离、零解密解析 `v3:` 外层签发时刻与离线降级态、`upstream.device_token_max_age` 超期硬作废、`upstream.device_platform`（`macos` / `windows`）热切换，以及配置页与账号抽屉脱敏自检卡片（Windows / Wine 供票画像防风控效果未确认，[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)、[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[外部设备令牌接入](device-token.md)。
+- **账号池原账号直接「重新登录」并校验身份**：会话失效账号同时保留「重新登录」与「解冻」，重登沿用原地区、代理与稳定 `device_id` 并按目标 UID 解析外部令牌，落盘前核对 UID 与企业 ID，完整保留分组、备注、优先级与用量记录（[#41](https://github.com/yreidev/workbuddy2api-panel/issues/41)），详见[管理面板](panel.md#原账号重新登录)。
+- **全局 `/v1/models` 对外展示白名单与标准 `meta` 元数据对象**：新增热生效 `models.visible_mode` / `models.visible`（仅控制列表展示、不拦截调用）与面板管理入口，统一为 `/v1/models` 补齐标准 `meta` 对象与多平台元数据（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)），详见[配置](configuration.md#对外展示白名单)与[API 参考](api.md#模型名)。
+- **全局弹窗公告与公告中心**（`panel.announcements`，支持版本／通道本地定向、强提醒与 jsDelivr 镜像回退）、**调试诊断模式（`debug` / `WB2A_DEBUG`）与请求记录 TTFB / 吐速（`tok/s`）**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）、**批量／全部测活选模型**（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）与 **Cockpit 数组导出格式**（真实 Cockpit 客户端导入未确认），详见[管理面板](panel.md)与[导出到 Cockpit](cockpit-export.md)。
+
+### 变更
+
+- **WorkBuddy 出站协议与隔离全面对齐官方桌面端 `5.13.2` / `5.13.4`**：补齐五类运行时的 HTTP/1.1 头序与原始大小写、按账号隔离 TCP/TLS 长连接池、按账号持久化稳定 `device_id` 并派生连贯硬件画像、默认开启两域对话正文 `Content-Encoding: gzip`（`WB2A_UPSTREAM_GZIP=0` 可关闭，拒收自动回退明文），以及 `X-Feature-Module`、`X-Userinfo`、8 段 W3C `baggage` 与 `harnessMetadata` 等字段对齐（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)），详见[官方客户端对照](official-client.md)。
+- **优化长上下文请求预处理并改批量测活为串行错峰**：合并选号前与改写阶段的重复 JSON 解析并统一不转义 HTML（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）；全部／批量测活改为单并发错峰与探活词轻度随机化。
+
+### 修复
+
+- **换号按账号严格隔离会话、轮次、消息、链路、`prompt_cache_key` 与 `harnessMetadata`**（含联网搜索跨重启隔离），避免多号池换号暴露关联特征（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）。
+- **修复国际版对话与联网搜索因复用陈旧空闲连接导致的间歇性 `503`**，并在「请求记录」与「测活」保留传输层断流、超时与空正文上游错误脱敏根因（[#44](https://github.com/yreidev/workbuddy2api-panel/issues/44)）。
+- **完善客户端中途取消保护（`interrupted` 归类不罚号）、非 `12153` 并发 401 短窗合并与原账号重登并发竞态防护**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）。
+- **修复 WorkBuddy 账号 JSON 多文件导入只取首项并支持单文件多组数组**，详见[部署与导入账号](deployment.md#添加账号)。
+- **兼容带 `+build` 构建元数据后缀的本机 SemVer 版本号**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)），修正内置 `third_party/req` 头序排序缺陷并将上游多行错误正文压成单行输出。
+
+## [1.16.2-rc.1] - 2026-12-29
+
+发布候选版，在 `1.16.2-beta.20` 的基础上补齐单账号活跃粘性会话数上限与单账号保底积分覆盖，并汇总自 `1.16.1` 以来的全部用户可见变更，进入 `1.16.2` 冻结验收阶段。向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，默认配置行为不变，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-rc.1`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板将更新通道切至 `prerelease` 后可检测并一键更新本版本。
+
+### 新增
+
+- **单账号活跃粘性会话数上限与单账号保底积分覆盖**：新增热生效配置 `session_sticky.max_per_account`（默认 `0` 不限，支持环境变量 `WB2A_SESSION_MAX_PER_ACCOUNT`）及单账号持久化覆盖 `max_sticky_sessions`（`null` 跟随全局、`0` 显式不限、`>0` 为独立上限），老会话续用不受阻断，满额账号在新会话分配、回温与换号兜底中均被跳过（高优先级满额自动顺延次优先级），老会话过 TTL 即刻释放名额，全池满额时零上游请求返回 `503`（`code: sticky_session_limit_reached`，附带 `Retry-After`）；同步为积分保底新增单账号持久化覆盖 `credit_floor`（`null` 跟随全局 `pool.credit_floor`、`0` 显式关闭本号保底、`>0` 为本号独立保底）。管理面板配置页、账号详情抽屉（含单号当前活跃粘性会话数与生效保底展示）、账号批量菜单及 `/panel/api/accounts/{uid}/{credit_floor,sticky_limit}` 接口同步补齐（尚未经真实账号在线回归，未确认，[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)），详见[配置](configuration.md#会话粘性与-redis)、[网关与选号](gateway.md#会话粘性)与[管理面板](panel.md#面板接口)。
+- **对话与联网搜索短窗连续多号 `12153` 止损熔断门**：按「域 + 出口」隔离维护滑动窗口，60 秒内连掉 2 个不同且原先未禁用的账号即暂停向该出口派发 2 分钟（跳过同出口余号，无其他可接出口时零上游请求快速返回 `503 session_dead_circuit_open` 与 `Retry-After`，到期自动恢复或单号测活通过提前解除），详见[网关与选号](gateway.md#错误分类与账号处置)与[按号代理与代理池](proxy.md#风控波和-waf-按出口分开算)。
+- **识别大于 2 MiB 边缘连接重置并经只读探针闭环 401**：线上传输正文超过 2 MiB 且首字节前反复重置连接时，单次请求内至多发一次 5 秒超时的轻量只读余额汇总探针确认是否为边缘 `401`，是则转入既有刷新／`12153` 闭环，否则保留诊断日志且不污染前门熔断器与多 IP 重试（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[官方客户端对照](official-client.md#刷新令牌)。
+- **面板配置页新增国内版「防风控保守预设」弹窗与参数速查**：一键对比并仅填入草稿（不自动保存），将国内版 `pool.max_rpm` 调为 `6`、`balance_refresh_minutes` 调为 `30`、`keepalive_account_delay` 调为 `3m`、`task_account_delay / jitter` 调为 `15s`、`checkin_on_add` 设为关闭，启用动态外部令牌时同步填入 `device_token_max_age = 5m`（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#国内版防风控保守参数参考)。
+- **后台定时任务账号顺序随机打乱与可选「分散签到」（`schedule.checkin_spread`）**：多类后台定时任务每轮先洗牌账号副本；开启分散签到并设置至少两个不同签到时点后，将 WorkBuddy 个人号随机均分到当天剩余有效时点执行，国内版个人号随签随跑连登管家（补偿失败支持同日后续时点补试），最后一个时点查企业号额度并执行 Trae 国内版签到（[#49](https://github.com/yreidev/workbuddy2api-panel/pull/49)），详见[配置](configuration.md#定时任务)与[签到与连登管家](tasks.md#签到与连登管家)。
+- **保活专用账号间大间隔错峰（`schedule.keepalive_account_delay`）与入池立即签到开关（`schedule.checkin_on_add`）**：大号池可设 `3m`–`5m` 让保活脱离整点槽位异步错峰续期；`checkin_on_add` 默认关闭，交由定时签到错峰执行（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#定时任务)。
+- **WorkBuddy 桌面端会话生命周期对齐与吊销探测**：登录或重登自动发送 `sessions/report`，运行期按 `schedule.session_heartbeat_enabled` / `session_heartbeat_minutes` 定期发送 `sessions/heartbeat`，`12153` 禁用时只读探测 `sessions/status` 并持久化服务端吊销原因；面板账号抽屉新增「会话生命周期」卡片与「探测会话状态」按钮，详见[管理面板](panel.md#视图一览)与[定时任务](tasks.md#定时任务一览)。
+- **外部设备令牌（`X-Device-Token`）中立接入、双平台设备画像与自检体系**：新增面板鉴权推送 API、按号目录／单文件 5 秒热读（全链路 64 KiB 上限，支持 JSON `platform` 声明）、国际版与国内版全局令牌彻底隔离、零解密解析 `v3:` 外层签发时刻与离线降级态、`upstream.device_token_max_age` 超期硬作废、`upstream.device_platform`（`macos` / `windows`）热切换，以及配置页与账号抽屉脱敏自检卡片（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)、[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[外部设备令牌接入](device-token.md)。
+- **账号池原账号直接「重新登录」并校验身份**：会话失效账号同时保留「重新登录」与「解冻」，重登沿用原地区、代理与稳定 `device_id` 并按目标 UID 解析外部令牌，落盘前核对 UID 与企业 ID，完整保留分组、备注、优先级与用量记录（[#41](https://github.com/yreidev/workbuddy2api-panel/issues/41)），详见[管理面板](panel.md#原账号重新登录)。
+- **全局 `/v1/models` 对外展示白名单与标准 `meta` 元数据对象**：新增热生效 `models.visible_mode` / `models.visible`（仅控制列表展示、不拦截调用）与面板管理入口，统一为 `/v1/models` 补齐标准 `meta` 对象与多平台元数据（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)），详见[配置](configuration.md#对外展示白名单)与[API 参考](api.md#模型名)。
+- **全局弹窗公告与公告中心**（`panel.announcements`，支持版本／通道本地定向、强提醒与 jsDelivr 镜像回退）、**调试诊断模式（`debug` / `WB2A_DEBUG`）与请求记录 TTFB / 吐速（`tok/s`）**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）、**批量／全部测活选模型**（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）与 **Cockpit 数组导出格式**，详见[管理面板](panel.md)与[导出到 Cockpit](cockpit-export.md)。
+
+### 变更
+
+- **WorkBuddy 出站协议与隔离全面对齐官方桌面端 `5.13.2` / `5.13.4`**：补齐五类运行时的 HTTP/1.1 头序与原始大小写、按账号隔离 TCP/TLS 长连接池、按账号持久化稳定 `device_id` 并派生连贯硬件画像、默认开启两域对话正文 `Content-Encoding: gzip`（`WB2A_UPSTREAM_GZIP=0` 可关闭，拒收自动回退明文），以及 `X-Feature-Module`、`X-Userinfo`、8 段 W3C `baggage` 与 `harnessMetadata` 等字段对齐（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)），详见[官方客户端对照](official-client.md)。
+- **优化长上下文请求预处理并改批量测活为串行错峰**：合并选号前与改写阶段的重复 JSON 解析并统一不转义 HTML（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）；全部／批量测活改为单并发错峰与探活词轻度随机化。
+
+### 修复
+
+- **换号按账号严格隔离会话、轮次、消息、链路、`prompt_cache_key` 与 `harnessMetadata`**（含联网搜索跨重启隔离），避免多号池换号暴露关联特征（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）。
+- **修复国际版对话与联网搜索因复用陈旧空闲连接导致的间歇性 `503`**，并在「请求记录」与「测活」保留传输层断流、超时与空正文上游错误脱敏根因（[#44](https://github.com/yreidev/workbuddy2api-panel/issues/44)）。
+- **完善客户端中途取消保护（`interrupted` 归类不罚号）、非 `12153` 并发 401 短窗合并与原账号重登并发竞态防护**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）。
+- **修复 WorkBuddy 账号 JSON 多文件导入只取首项并支持单文件多组数组**，详见[部署与导入账号](deployment.md#添加账号)。
+- **兼容带 `+build` 构建元数据后缀的本机 SemVer 版本号**（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)），修正内置 `third_party/req` 头序排序缺陷并将上游多行错误正文压成单行输出。
+
+## [1.16.2-beta.20] - 2026-12-29
+
+预发布测试版，在 `1.16.2-beta.19` 的基础上新增后台定时任务账号顺序随机打乱与可选的个人号「分散签到」（[#49](https://github.com/yreidev/workbuddy2api-panel/pull/49)）。本版分散签到与连登随号执行改动使用本地假上游完成全量与竞态测试，尚未经真实账号在线回归，按规范先发预发布版供 `prerelease` 通道验证；向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，默认配置行为不变（分散签到默认关闭），原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.20`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。
+
+### 新增
+
+- **定时任务新增可选「分散签到」（`schedule.checkin_spread`）**：默认关闭，可在面板「配置 → 定时任务 → 自动签到」开启并热生效。设置至少两个不同的签到时点（`schedule.checkin_hours`）后，网关按日将尚未签到的 WorkBuddy 国内版和国际版个人号随机均分到当天剩余有效时点执行，同一时点内仍按账号间隔限速；签到失败、盘中新增账号、迟到补跑、重启或修改时点／开关后，从下一时点起自动按剩余时点重排。国内版个人号签到与查余额后随即执行本号连登管家（含新手礼包与积分补偿，失败时在同日后续时点自动补试），国际版个人号跳过连登；最后一个有效时点照常查询企业号额度并执行 Trae 国内版签到，不再全量扫描连登。仅设单一时点、手动「全部签到」、添加账号时立即签到与保守预设均保持原有行为（真实账号在线表现尚未确认，[#49](https://github.com/yreidev/workbuddy2api-panel/pull/49)），详见[配置](configuration.md#定时任务)与[签到与连登管家](tasks.md#签到与连登管家)。
+
+### 变更
+
+- **后台定时任务每轮随机打乱账号执行顺序**：签到、连登管家、Token 保活、猫猫旅行、活跃上报、夜猫子、后台余额刷新、定时测活与桌面端会话心跳每轮先洗牌账号快照再依次执行，避免大号池每轮总按固定顺序请求上游；不改变账号池选号顺序与手动批量测活顺序（[#49](https://github.com/yreidev/workbuddy2api-panel/pull/49)），详见[定时任务](tasks.md#定时任务一览)。
+
+## [1.16.2-beta.19] - 2026-12-29
+
+预发布测试版，在 `1.16.2-beta.18` 的基础上新增按「域 + 出口」隔离的「短窗连续多号 `12153` 止损熔断门」，避免外部设备令牌陈旧／降级、平台画像不一致或出口实时设备风控导致自动换号与客户端重试把整池健康账号逐个送进火坑。本版包含未经真实账号线上连环 `12153` 场景在线回归的防风控止损策略改动，按规范先发预发布版供 `prerelease` 通道验证；向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，默认配置行为不变，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.19`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。
+
+### 新增
+
+- **对话与联网搜索新增短窗连续多号 `12153` 止损熔断门**：在进程内按「域 + 出口」独立维护滑动判定窗——60 秒内同一域同一出口有 2 个不同且原先未禁用的账号在对话或联网搜索路径连续遭遇 `12153`（覆盖临期提前刷新、401 按需刷新与直出 `12153`），立即暂停向该出口派发 2 分钟（激活期内不续期）。触发本次熔断的请求会跳过同域同出口余号（有其他代理出口或开启跨域均衡时无缝切走，多候选路由同步降权），无其他可接出口时立即返回 `503`（`code: session_dead_circuit_open`、附带 `Retry-After` 与排查提示并保留上游 `12153` 原文）；熔断期内后续客户端重试在选号前直接拦回（零上游请求），保住其余健康账号。已禁用号复测再回 `12153` 不计入，国内版与国际版、代理池不同出口严格隔离；到期自动恢复，修复配置后在面板对任意健康号点一次单号测活通过即可提前解除（线上真实连环 `12153` 场景尚未回归，未确认），详见[网关与选号](gateway.md#错误分类与账号处置)与[按号代理与代理池](proxy.md#风控波和-waf-按出口分开算)。
+
+## [1.16.2-beta.18] - 2026-12-29
+
+预发布测试版，在 `1.16.2-beta.17` 的基础上补齐大于 2 MiB 对话请求触发边缘连接重置（`ECONNRESET` / `EPIPE` / `EOF`）时的只读 401 探针闭环与防熔断误伤保护，并在管理面板配置页新增国内版「防风控保守预设」弹窗与参数速查文档（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)）。本版包含未经真实账号在线回归的大于 2 MiB 边缘重置探针改动，按规范先发预发布版供 `prerelease` 通道验证；向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，默认配置行为不变，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.18`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。
+
+### 新增
+
+- **识别大于 2 MiB 边缘重置并经只读账单探针闭环 401**：当对话请求实际发出正文（gzip 压缩后）超过 2 MiB 且未收到首字节即遭遇连接重置，并在既有单次陈旧连接重拨后仍持续重置时，单次请求内最多发送一次 5 秒超时的轻量只读探针 `POST /billing/meter/get-user-resource-summary`（复用账号代理、跳过无关自定义中继、不触发自动刷新）；探针确认返回 `401` 时自动升格为标准上游 `401` 错误交由既有令牌刷新与 `12153` 禁号换号流程闭环，非 `401` 则记脱敏诊断日志与面板请求记录，且跳过前门域名熔断计数与同域名多 IP 重试轰炸（真实账号线上 `>2 MiB` 边缘重置实测结果尚未确认），详见[官方客户端对照](official-client.md#刷新令牌)。
+- **管理面板配置页新增国内版「防风控保守预设」弹窗与速查文档**：在「配置」顶栏新增「防风控保守预设」按钮，打开后逐项对比当前值与保守目标值，点击「填入草稿」仅写入未保存草稿、不自动保存——仅调整国内版 `pool.max_rpm = 6`（国际版上限与单账号并发上限 `3` 保持不变），同步将 `schedule.balance_refresh_minutes` 设为 `30`、`keepalive_account_delay` 设为 `3m`、`task_account_delay` 与 `task_account_jitter` 设为 `15s`、`checkin_on_add` 设为关闭，并仅在启用动态外部设备令牌模式时填入 `upstream.device_token_max_age = 5m`（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#国内版防风控保守参数参考)与[管理面板](panel.md#视图一览)。
+
+### 变更
+
+- **同步官方客户端对照与外部设备令牌接入文档**：核对并对齐[官方客户端对照](official-client.md#几类请求)中的请求头及设备画像说明，并在[外部设备令牌接入](device-token.md#3-外部脚本对接通用避坑)补充外部脚本对接网关的通用避坑事项与社区讨论入口（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）。
+
+## [1.16.2-beta.17] - 2026-12-29
+
+预发布测试版，在 `1.16.2-beta.16` 的基础上修复真实分段 `v3:` 设备令牌外层签发时刻解析、精简配置省略超时时误覆盖出站设备画像平台，以及原账号「重新登录」在按号供票模式下未按目标账号透传外部设备令牌与平台画像的问题（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)）。向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，升级后不用改配置，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.17`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。
+
+### 修复
+
+- **兼容真实 `#` 分段 `v3:` 外部设备令牌的外层签发时刻与离线降级态解析**：修正带 `#0#` 分段后缀的真实国内版 `v3:` 令牌无法解析 `issued_at` 与 `downgraded` 的问题，确保面板状态自检与 `upstream.device_token_max_age` 超期硬作废对真实样本正常生效，并同步记录线上核实结果，详见[外部设备令牌接入](device-token.md)与[官方客户端对照](official-client.md#设备与平台)。
+- **修复原账号「重新登录」未按目标账号解析外部设备令牌与平台画像的问题**：在按号目录（无 `default.txt`）或按号推送模式下，面板「重新登录」现按目标账号 `uid` 在发起授权、轮询令牌与取账号全三步透传对应 `X-Device-Token` 并自动跟随显式声明的 `platform` 设备画像；已知账号缺号或超期以及登录环境变量超期时严格隔离停发、不再回落 `default.txt` 或全局静态兜底；国内版重登弹窗顶部自检横幅同步改为按目标账号核对并在未命中时显式提示，详见[外部设备令牌接入](device-token.md#五面板自检与常见排查)。
+- **修复省略请求超时字段时 `upstream.device_platform` 被重置为 `macos` 的问题**：当配置文件或局部配置提交省略 `upstream.timeout_seconds`（或设为 `0`）时，不再误将显式指定的 `windows` 平台覆盖回 `macos`，非法平台值也会正常报错拦截。
+
+## [1.16.2-beta.16] - 2026-12-29
+
+预发布测试版，在 `1.16.2-beta.15` 的基础上围绕国内版大号池防风控与跨平台外部设备令牌（`X-Device-Token`）供票补齐五项改进：新增官方核对的 Windows x64 设备画像与供票平台自动跟随、国际版与国内版全局外部令牌严格隔离、零解密解析 `v3:` 外层签发时刻与超期硬作废、保活专用账号间大间隔错峰，以及批量测活串行错峰与多行上游报错单行压缩（[#38](https://github.com/yreidev/workbuddy2api-panel/issues/38)、[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)）。本版包含未经真实 Windows / Wine 供票环境在线回归的 Windows 设备画像改动，按规范先发预发布版供 `prerelease` 通道验证；向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，默认配置行为不变，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.16`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。
+
+### 新增
+
+- **支持 Windows x64 设备画像与外部供票平台自动跟随**：对照官方 Windows `5.13.2.46730741` 安装包新增热生效配置 `upstream.device_platform`（`macos` 默认／`windows`，支持环境变量 `WB2A_DEVICE_PLATFORM`，面板「配置 → 上游与高级 → 出站请求」即时切换），同步对齐 `X-Client-Platform`、`X-Stainless-OS` / `Arch`、`X-Client-Platform-Version`、`DESKTOP-` / `LAPTOP-` 设备名、Windows 硬件规格上报与官网网页 UA；外部推送 API（JSON `platform` 字段或可选请求头 `X-Device-Platform`）与 JSON 令牌文件（`{"token":"v3:...","platform":"windows|macos"}`）显式声明平台时按账号自动跟随切换画像（Windows 画像在真实 Windows / Wine 供票下的防风控效果尚待社区实测，未确认），详见[外部设备令牌接入](device-token.md)与[官方客户端对照](official-client.md#设备与平台)。
+- **零解密解析 `v3:` 令牌签发时刻／离线降级态与超期硬作废开关**：仅读取 `v3:` 外层未加密前 9 字节提取真实签发时刻（`issued_at`）与离线降级态（`downgraded`，`0x01`），绝不触碰密钥或密文；新增热生效配置 `upstream.device_token_max_age`（默认 `0` 关闭，支持环境变量 `WB2A_DEVICE_TOKEN_MAX_AGE`，面板「配置 → 上游与高级 → 出站请求」可配），设为大于 `0`（如 `5m`）后对签发或更新时间超期的令牌直接硬作废停发（宁缺毋滥，绝不回落更旧静态缓存）；面板状态卡、账号详情与添加账号弹窗同步展示签发时刻、离线降级、超期停发与跨平台画像提示，详见[外部设备令牌接入](device-token.md)与[配置](configuration.md#上游)。
+- **保活支持专用账号间大间隔错峰且不阻塞整点槽位**：新增热生效配置 `schedule.keepalive_account_delay`（默认 `0` 沿用 `task_account_delay`，大号池可按需设为 `3m`–`5m`，面板「配置 → 定时任务 → Token 保活」可配），在保活账号间按该基础间隔加随机抖动错开续期以避免多号同秒轮换 RT；启用专用大间隔时整点保活脱离槽位异步运行、不耽误后续夜猫子与成长任务，并带防重入保护（[#47](https://github.com/yreidev/workbuddy2api-panel/issues/47)），详见[配置](configuration.md#定时任务)。
+
+### 修复
+
+- **批量／全部测活改为串行错峰并轻度随机化探活短语**：全部测活与多选批量测活由并发 2、零停顿改为单并发串行并复用 `schedule.task_account_delay` / `task_account_jitter` 错峰等待，探活词改为从简短日常问候中随机挑选（仍限 `max_tokens=16`），降低大号池短时间同模集中探活触发会话吊销的风险，详见[管理面板](panel.md#测活)。
+- **国际版账号与登录彻底隔离国内版全局外部设备令牌**：国际版（`realm=global`）账号与国际版 OAuth 登录不再继承单文件 `upstream.device_token_file`、目录 `default.txt`、全局 HTTP 推送或静态 `upstream.device_token`，避免将国内版 `X-Device-Token` 混发至 `www.workbuddy.ai`；仅显式按号推送、按号目录 `<uid>.txt`、账号凭证 `device_token` 或命令行登录环境变量仍正常放行，详见[外部设备令牌接入](device-token.md#四解析优先级与发送范围)。
+- **上游多行错误正文压成单行输出**：折叠 APISIX / openresty 401 与 5xx 等多行 HTML 错误页中的换行与多余空白后再截断，避免运行日志把单条上游报错拆散成多条错序片段。
+
 ## [1.16.2-beta.15] - 2026-12-28
 
 预发布测试版，在 `1.16.2-beta.14` 的基础上新增全局 `/v1/models` 展示白名单模式与面板可视化开关，并为 `/v1/models` 补齐面向第三方配置切换工具的标准 `meta` 对象与多平台元数据（[#40](https://github.com/yreidev/workbuddy2api-panel/issues/40)）；同步记录 `1.16.2-beta.14` 在真实线上账号上的两域全链路回归结果。向下兼容 `1.16.1` 与此前 `1.16.2-beta.*`，升级后不用改配置，原有账号凭证、密钥与日志数据原样保留。Docker 镜像仅推送完整版本标签 `1.16.2-beta.15`（`linux/amd64` 与 `linux/arm64`），固定下载链接与 `latest` 仍指向 `1.16.1`；面板更新通道为 `prerelease` 时可检测并一键更新本版本。

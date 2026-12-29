@@ -753,6 +753,15 @@ type Client struct {
 	// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，上限 64 KiB；支持单文件与按号目录 <dir>/<uid>.txt）。
 	DeviceTokenFile string
 
+	// DevicePlatform 全局默认出站设备画像平台（"macos" 或 "windows"，空 = "macos"）。
+	// 当某个账号命中的外部 X-Device-Token 显式声明了 platform 时，按号自动跟随令牌平台。
+	DevicePlatform string
+
+	// DeviceTokenMaxAge 外部设备令牌最大有效期（config upstream.device_token_max_age，热生效）：
+	// <=0 表示关闭（超 5 分钟仅在面板标 stale 提醒，仍继续发送）；>0 时依据 v3: 外层明文签发时刻
+	// 与动态来源更新时间判定，超期即硬作废不发送（宁缺毋滥，绝不回落更旧静态缓存）。
+	DeviceTokenMaxAge time.Duration
+
 	// dtPushMu 保护通过面板 API 推送的外部实时设备令牌（仅驻留进程内存，绝不落盘）。
 	dtPushMu     sync.Mutex
 	dtPushGlobal *pushedDeviceToken
@@ -2057,15 +2066,17 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 
 	// 选入口：前门熔断器关着发 chatBase，打开时可能直接发备用入口（见 failover.go）。
 	plan := c.chatFailoverPlan(a, base)
-	sendOnce := func(hdr http.Header, payload []byte) (io.ReadCloser, int, []byte, error) {
+	probed := false
+	sendOnce := func(hdr http.Header, payload []byte, gz bool) (io.ReadCloser, int, []byte, error) {
+		pm := chatPayloadMeta{rawBytes: len(prepared), gzipped: gz, probed: &probed}
 		if !plan.active {
-			first := c.chatStreamOnce(ctx, a, plan.firstBase, hdr, payload, nil)
+			first := c.chatStreamOnce(ctx, a, plan.firstBase, hdr, payload, nil, pm)
 			return first.rc, first.status, first.body, first.err
 		}
 		// 国内版可信前门：在入口与地址之间按官方规则切换（见 failover.go）。
-		return c.chatStreamWithFailover(ctx, a, plan, hdr, payload)
+		return c.chatStreamWithFailover(ctx, a, plan, hdr, payload, pm)
 	}
-	rc, status, respBody, err = sendOnce(header, sendBody)
+	rc, status, respBody, err = sendOnce(header, sendBody, gzEncoded)
 	if gzEncoded && isGzipRejectedResponse(status, respBody) {
 		if rc != nil {
 			_ = rc.Close()
@@ -2074,7 +2085,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			logfmt.Label(a.UID, a.Nickname), failoverOrigin(base), status)
 		plainHeader := header.Clone()
 		plainHeader.Del("Content-Encoding")
-		return sendOnce(plainHeader, prepared)
+		return sendOnce(plainHeader, prepared, false)
 	}
 	return rc, status, respBody, err
 }
@@ -2140,7 +2151,7 @@ type chatOnceResult struct {
 // 逻辑原样抽出，供入口切换与地址层复用。header 由外层 ChatHeaders 只生成一次后传入，
 // 保证切入口时请求头原样复用、请求体每次重新造 bytes.NewReader，只换 scheme+host。
 // rt 非 nil 时用地址层的「钉 IP」Transport 发这次请求（URL、Host、SNI 都不变）。
-func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string, header http.Header, prepared []byte, rt http.RoundTripper) chatOnceResult {
+func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string, header http.Header, prepared []byte, rt http.RoundTripper, pm chatPayloadMeta) chatOnceResult {
 	hc := c.chatHTTP()
 	if rt != nil {
 		// 钉 IP 的 Transport 独立（连接池里的连接连的是别的 IP）：复制 client 只换
@@ -2196,6 +2207,48 @@ func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string
 				log.Printf("WARN: [upstream] chat_stream acct=%s: reused idle conn failed (%s), retrying once on fresh connection",
 					logfmt.Label(a.UID, a.Nickname), logfmt.MaskIPs(err.Error()))
 				continue
+			}
+			// 线上传输体 > 2 MiB 且首字节前被对端重置：APISIX / OpenResty 拒收失效 token 时常直接 TCP RST
+			// 而非返回 401；执行至多一次只读余额探针复核，确认 401 即直接升级为标准 401 错误闭环处理。
+			if isLargeBodyEdgeResetErr(err, len(prepared), gotFirstByte.Load()) {
+				rawBytes := pm.rawBytes
+				if rawBytes <= 0 {
+					rawBytes = len(prepared)
+				}
+				didProbe := false
+				if pm.probed == nil || !*pm.probed {
+					if pm.probed != nil {
+						*pm.probed = true
+					}
+					didProbe = true
+					if probeBody, probeHdr, confirmed := c.probeEdgeAuthRefusal(ctx, a, origin); confirmed {
+						kind := Classify(http.StatusUnauthorized, string(probeBody))
+						if kind == ErrNone {
+							kind = ErrClient
+						}
+						log.Printf("WARN: [upstream] chat_stream acct=%s: large body reset (wire=%.1fMiB raw=%.1fMiB) confirmed as HTTP 401 (%s) via billing probe",
+							logfmt.Label(a.UID, a.Nickname), float64(len(prepared))/(1<<20), float64(rawBytes)/(1<<20), kind)
+						ue := &Error{
+							Kind:   kind,
+							Status: http.StatusUnauthorized,
+							Msg:    truncate(string(probeBody), 200),
+						}
+						if d, ok := ParseRetryAfter(probeHdr); ok {
+							ue.RetryAfter = d
+						}
+						return chatOnceResult{status: http.StatusUnauthorized, body: probeBody, err: ue}
+					}
+				}
+				lre := &LargePayloadResetError{
+					WireBytes: len(prepared),
+					RawBytes:  rawBytes,
+					Gzipped:   pm.gzipped,
+					Probed:    didProbe,
+					Err:       err,
+				}
+				log.Printf("WARN: [upstream] chat_stream acct=%s: %s（>2 MiB 请求被边缘鉴权拒收时常直接重置连接而非返回 401）",
+					logfmt.Label(a.UID, a.Nickname), lre.Error())
+				return chatOnceResult{err: lre}
 			}
 			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
 			return chatOnceResult{err: err}
@@ -3575,6 +3628,7 @@ func isAlreadyCheckinMsg(msg string) bool {
 	return false
 }
 
+// truncate 将上游错误正文压成单行再按 UTF-8 边界截断，避免 APISIX HTML 等多行回包把运行日志拆散。
 func truncate(s string, n int) string {
-	return logfmt.Truncate(s, n)
+	return logfmt.TruncateOneLine(s, n)
 }

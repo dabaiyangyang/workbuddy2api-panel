@@ -23,6 +23,7 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/prompt"
 	"github.com/yreidev/workbuddy2api-panel/internal/targets"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
 
 // Config 顶层配置。
@@ -154,6 +155,7 @@ type Config struct {
 		//   - 无需猜测哨兵（[-1] 之类），非法小时一律报错并提示改用本开关。
 		// 旧 config 里的该键因 JSON 未知字段而自然忽略，不报错。
 		CheckinEnabled bool `json:"checkin_enabled"` // 缺省 true；false = 关签到
+		CheckinSpread  bool `json:"checkin_spread"`  // 默认关闭；开启后将个人号分散到不同签到时点
 		// CheckinOnAdd 面板添加 / 导入账号完成后是否立即触发一次每日签到（缺省 false）。
 		// 默认关闭：新号入池后不再立刻紧接着发签到请求，交由定时签到错峰执行；
 		// 手动单号签到、余额查询与国际版注册/试用激活不受影响。热生效。
@@ -199,6 +201,10 @@ type Config struct {
 		// （或无到期时间）的账号，避免对 30 天有效期的 token 每天强制轮换；"0" = 每次定时保活都全量强制刷新。
 		// 面板手动「全部保活」不受此窗口限制。热生效。
 		KeepaliveRenewBefore string `json:"keepalive_renew_before"`
+		// KeepaliveAccountDelay Token 保活专用账号间大间隔（默认 "0" = 沿用 task_account_delay）：
+		// 大号池可单独设为 "3m" / "5m"，在账号间按此基础间隔 + task_account_jitter 错开续期，避免多号同秒
+		// 轮换 refreshToken 产生同相位关联，且脱离整点槽位异步跑、不阻塞后续定时任务。热生效。
+		KeepaliveAccountDelay string `json:"keepalive_account_delay"`
 
 		// 后台任务节流与随机抖动（全部热生效）：
 		//   - TaskSlotJitter：整点任务启动随机延迟上限（默认 "5m"，上限 "55m"，"0" = 准点）；余额刷新/定时测活每轮也叠加不超过自身间隔的随机抖动。
@@ -251,6 +257,12 @@ type Config struct {
 		DeviceToken string `json:"device_token"`
 		// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，单文件上限 64 KiB，支持单文件与按号目录 <dir>/<uid>.txt）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DevicePlatform 全局默认出站设备画像平台："macos"（默认，Apple Silicon）或 "windows"（Windows x64，
+		// 适配 Windows / Linux Wine 外部 X-Device-Token 供票）；热生效。外部令牌若显式声明 platform 会按号优先覆盖。
+		DevicePlatform string `json:"device_platform"`
+		// DeviceTokenMaxAge 外部设备令牌最大有效期（默认 "0" = 关闭，超 5 分钟仅面板提示陈旧不丢弃）：
+		// 开启后（如 "5m"）依据 v3: 明文签发时刻与动态来源更新时间判定，超期即硬作废停发（宁缺毋滥，绝不回落旧缓存）。热生效。
+		DeviceTokenMaxAge string `json:"device_token_max_age"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// ModelOptimization 允许上游用对话做模型优化（默认 false）：false 时对话一律带
@@ -341,6 +353,9 @@ type Config struct {
 		Enabled    bool   `json:"enabled"`     // 默认 true
 		TTL        string `json:"ttl"`         // 会话绑定 TTL，默认 "30m"
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
+		// MaxPerAccount 单账号同时允许绑定的未过期活跃粘性会话数默认上限；0 = 不限制。
+		// 老会话 TTL 过期前不再向满额账号分配新会话；各账号可在面板详情或批量操作单独覆盖。热生效。
+		MaxPerAccount int `json:"max_per_account"`
 	} `json:"session_sticky"`
 
 	// 解析后
@@ -356,10 +371,12 @@ type Config struct {
 	LivenessInterval         time.Duration `json:"-"` // 定时测活间隔；0 = 关闭（liveness_enabled=false）
 	SessionHeartbeatInterval time.Duration `json:"-"` // 桌面端会话心跳间隔；0 = 关闭（session_heartbeat_enabled=false）
 	KeepaliveRenewBeforeDur  time.Duration `json:"-"` // 定时保活提前续期窗口；0 = 每次全量强制刷新
+	KeepaliveAccountDelayDur time.Duration `json:"-"` // Token 保活专用账号间大间隔；0 = 沿用 task_account_delay
 	TaskSlotJitterDur        time.Duration `json:"-"` // 整点与周期任务随机启动抖动上限
 	TaskKindStaggerDur       time.Duration `json:"-"` // 同槽位多类任务错峰基础间隔
 	TaskAccountDelayDur      time.Duration `json:"-"` // 后台任务账号间基础间隔
 	TaskAccountJitterDur     time.Duration `json:"-"` // 后台任务账号间随机附加间隔上限
+	DeviceTokenMaxAgeDur     time.Duration `json:"-"` // 外部设备令牌超期硬作废阈值；0 = 关闭
 	ExpiringSoonDur          time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
@@ -422,11 +439,14 @@ func Default() *Config {
 	c.Schedule.SessionHeartbeatEnabled = true
 	c.Schedule.SessionHeartbeatMinutes = 30
 	c.Schedule.KeepaliveRenewBefore = "168h"
+	c.Schedule.KeepaliveAccountDelay = "0"
 	c.Schedule.TaskSlotJitter = "5m"
 	c.Schedule.TaskKindStagger = "10s"
 	c.Schedule.TaskAccountDelay = "2s"
 	c.Schedule.TaskAccountJitter = "3s"
 	c.Upstream.TimeoutSeconds = 120
+	c.Upstream.DevicePlatform = upstream.DevicePlatformMacOS
+	c.Upstream.DeviceTokenMaxAge = "0"
 	// TLSFingerprint 缺省 true（伪装官方客户端的 TLS 指纹）；键缺席保留 true，显式 false 才关。
 	c.Upstream.TLSFingerprint = true
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
@@ -610,6 +630,12 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
 	}
+	if v := os.Getenv("WB2A_DEVICE_PLATFORM"); v != "" {
+		c.Upstream.DevicePlatform = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_AGE"); v != "" {
+		c.Upstream.DeviceTokenMaxAge = v
+	}
 	if v := os.Getenv("WB2A_PASSTHROUGH_IP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Upstream.PassthroughIP = b
@@ -623,6 +649,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_TLS_FINGERPRINT"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Upstream.TLSFingerprint = b
+		}
+	}
+	if v := os.Getenv("WB2A_SESSION_MAX_PER_ACCOUNT"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.SessionSticky.MaxPerAccount = n
 		}
 	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
@@ -717,6 +748,10 @@ func (c *Config) normalize() error {
 	}
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+	}
+	// 单账号活跃粘性会话数上限：0 是合法默认（不限），负值钳 0。
+	if c.SessionSticky.MaxPerAccount < 0 {
+		c.SessionSticky.MaxPerAccount = 0
 	}
 	// 快过期窗口：空 = 禁用（ExpiringSoonDur 0）；非空必须可解析（拼写错误 fail fast）。
 	if c.Pool.ExpiringSoon != "" {
@@ -849,10 +884,12 @@ func (c *Config) normalize() error {
 		field string
 	}{
 		{&c.Schedule.KeepaliveRenewBefore, &c.KeepaliveRenewBeforeDur, "168h", "schedule.keepalive_renew_before"},
+		{&c.Schedule.KeepaliveAccountDelay, &c.KeepaliveAccountDelayDur, "0", "schedule.keepalive_account_delay"},
 		{&c.Schedule.TaskSlotJitter, &c.TaskSlotJitterDur, "5m", "schedule.task_slot_jitter"},
 		{&c.Schedule.TaskKindStagger, &c.TaskKindStaggerDur, "10s", "schedule.task_kind_stagger"},
 		{&c.Schedule.TaskAccountDelay, &c.TaskAccountDelayDur, "2s", "schedule.task_account_delay"},
 		{&c.Schedule.TaskAccountJitter, &c.TaskAccountJitterDur, "3s", "schedule.task_account_jitter"},
+		{&c.Upstream.DeviceTokenMaxAge, &c.DeviceTokenMaxAgeDur, "0", "upstream.device_token_max_age"},
 	} {
 		if strings.TrimSpace(*item.raw) == "" {
 			*item.raw = item.def
@@ -883,6 +920,13 @@ func (c *Config) normalize() error {
 	}
 	if err := c.normalizeDNSServers(); err != nil {
 		return err
+	}
+	if plat, ok := upstream.NormalizeDevicePlatform(c.Upstream.DevicePlatform); !ok {
+		return fmt.Errorf("upstream.device_platform 只能是 macos、windows，不认 %q", c.Upstream.DevicePlatform)
+	} else if plat == "" {
+		c.Upstream.DevicePlatform = upstream.DevicePlatformMacOS
+	} else {
+		c.Upstream.DevicePlatform = plat
 	}
 	switch c.Panel.UpdateChannel {
 	case "":

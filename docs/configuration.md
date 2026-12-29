@@ -5,6 +5,7 @@
 大多数配置项都能在面板「配置」页直接修改，保存后立即生效；需要重启的字段，面板会在保存后列出来。
 
 - [最常改的几项](#最常改的几项)
+- [国内版防风控保守参数参考](#国内版防风控保守参数参考)
 - [字段速查](#字段速查)
 - [上游超时](#上游超时)
 - [环境变量](#环境变量)
@@ -22,6 +23,23 @@
 | `prompt.mode` | `passthrough` | 客户端的系统提示词频繁被上游内容审核误拦时改成 `custom` |
 | `schedule.*_enabled` | 全部 `true` | 关掉不需要的定时任务 |
 | `global.enabled` | `true` | 只用国内版、想彻底关掉国际版路由时设 `false` |
+
+## 国内版防风控保守参数参考
+
+网关默认配置面向通用场景保持向下兼容；如果运行国内版多账号池、希望降低同出口高频并发与批次集群特征，可在面板「配置」页右上角点击 **「防风控保守预设」** 预览并一键填入表单草稿（全部为热生效项，不直接保存，不改单号最大在途、国际版限频、密钥、代理或设备画像）：
+
+| 配置项 | 默认 | 面板保守预设 | 50+ 大号池可进一步收紧 | 说明 |
+|---|---|---|---|---|
+| `pool.max_rpm` | `0`（不限） | `6` | `4`–`6` | 限制国内版单账号每分钟请求数，避免单号突发吃 `429` 或风控升级 |
+| `schedule.balance_refresh_minutes` | `5` | `30` | `30`–`60` | 降低后台余额轮询频率（本轮结束后才重排下一轮，无重叠） |
+| `schedule.keepalive_account_delay` | `0` | `3m` | `3m`–`5m` | 保活专用账号间大间隔异步错峰，避开多号同秒轮换刷新令牌 |
+| `schedule.task_account_delay` | `2s` | `15s` | `20s`–`25s` | 签到、余额、批量测活的账号间基础停顿 |
+| `schedule.task_account_jitter` | `3s` | `15s` | `25s`–`35s` | 账号间随机附加抖动上限，打破固定节拍 |
+| `schedule.checkin_on_add` | `false` | `false` | `false` | 新号入池不立刻发签到，交由定时签到错峰 |
+| `upstream.device_token_max_age` | `0`（关） | 动态供票时自动填 `5m` | `5m` | 仅在已接入外部文件 / 按号目录 / 推送 API 时开启，超期停发绝不发死票；未配置或静态配置时保持 `0` |
+
+> [!TIP]
+> **大请求（>2 MiB）遭遇 `ECONNRESET` 排查提示**：上游边缘网关在拒收已失效的会话令牌时，若线上传输请求体超过 `2 MiB`（开启默认正文 gzip 后通常对应含大图或超大上下文的请求），往往直接重置连接而非返回 `401`。网关现已自动对该类首字节前重置发起至多一次只读余额探针复核——若探针确认为 `401` 将直接走既有按需刷新 / `12153` 禁用闭环，不再误触发主入口熔断或多 IP 盲重发；未确认 `401` 时会在运行日志与面板「请求记录」中明确标注 `large body reset (wire ... > 2 MiB; possible edge 401)`。
 
 ## 字段速查
 
@@ -82,12 +100,14 @@
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `schedule.checkin_hours` | `[9, 21]` | 签到 + 余额查询，末尾顺带跑连登兑换与抽奖 |
+| `schedule.checkin_hours` | `[9, 21]` | 签到 + 余额查询，顺带跑连登兑换与抽奖 |
+| `schedule.checkin_spread` | `false` | 分散签到（热生效）：至少设置两个不同的签到时点时，把 WorkBuddy 个人号随机均分到当天剩余时点。国内版个人号签到后随即跑连登管家（含补偿）。最后一个时点查企业号额度并执行 Trae 国内版签到。手动签到不受影响，见[签到与连登管家](tasks.md#签到与连登管家) |
 | `schedule.growth_hours` | `[1]` | 成长任务队列：扫描全部账号并执行待办 |
 | `schedule.travel_hours` | `[9, 21]` | 猫猫旅行：领养 / 派出 / 领奖 |
 | `schedule.activity_hours` | `[10]` | 对话活跃上报（点亮连登、解锁领养） |
 | `schedule.keepalive_hours` | `[22]` | 刷新 token 保活 |
 | `schedule.keepalive_renew_before` | `168h` | 定时保活提前续期窗口（默认 7 天）：定时保活仅刷新距过期不足此时长或无到期时间的账号，避免对 30 天令牌每天无条件轮换；`"0"` = 每次定时保活均全量强制刷新。面板手动「全部保活」不受此窗口限制 |
+| `schedule.keepalive_account_delay` | `0` | Token 保活专用账号间大间隔（热生效）：`"0"` 沿用 `schedule.task_account_delay`；大号池可单独设为 `"3m"` / `"5m"`，在账号间按该基础间隔 + `task_account_jitter` 错开续期避免多号同秒轮换 RT，且脱离整点槽位异步执行不阻塞其他定时任务（同一时刻仅允许一轮保活运行） |
 | `schedule.blackcat_hours` | `[23]` | 夜猫子任务补足 |
 | `schedule.<任务>_enabled` | `true` | 每类任务各自的开关：`checkin` / `growth` / `travel` / `activity` / `keepalive` / `blackcat` |
 | `schedule.checkin_on_add` | `false` | 面板添加或导入账号完成后是否立即触发一次每日签到（热生效）。默认关闭，交由定时签到错峰执行；手动单号签到、余额查询与国际版注册/试用激活不受影响 |
@@ -124,7 +144,9 @@
 | `upstream.cli_version` | 空（两域均为 `2.185.0`） | UA 里 `CLI/` 段与 `extra_vars.harnessMetadata.harnessVersion` 的版本，是各域桌面端内置 CLI 的版本；填了就两个域都用这个值。联网搜索的 UA 例外：官方在那里写的是桌面端版本（`client_version`） |
 | `upstream.client_name` | 空（= `WorkBuddy`） | 对话请求的归属头。空或 `WorkBuddy` 时按官方桌面端发送 `X-Agent-Purpose`、`X-IDE-Name`、`X-IDE-Type`、`X-IDE-Version`，并对第一方桌面请求发送 `X-Client-Version`、`X-Client-Platform`、`X-Client-Product`；配 `SaaS` 是旧行为，不发这几组头（联网搜索同样不带 `X-IDE-*` 与 `X-Client-*`），积分、签到这类请求不带 UA。`X-Product` 不受这项影响，带它的请求和官方一样固定为 `SaaS` |
 | `upstream.device_token` | 空 | 设备令牌头 `X-Device-Token` 的静态全局兜底值；未配置时不发送、绝不构造 `X-Device-Token-Error`。解析按**实时源优先**：按号推送 API（`PUT /panel/api/accounts/{uid}/device_token`）> `upstream.device_token_file`（单文件或按号目录）> 全局推送 API（`PUT /panel/api/device_token`）> 账号文件里的 `device_token` > 本项；目录模式缺号时不跨号回退，详见[外部设备令牌接入](device-token.md)与[安全与合规](security.md) |
-| `upstream.device_token_file` | 空 | 外部实时设备令牌路径（5 秒热读缓存，单文件上限 64 KiB，拒绝含控制字符内容）。支持**单文件**（全局共享）与**按号目录**两种形态：传入目录路径时按 `<dir>/<uid>.txt`（兼容无后缀 `<dir>/<uid>`）逐号严格隔离读取、绝不跨号兜底（仅无 `uid` 的只读探测读取显式 `default.txt`）；Docker 部署请挂载父目录，详见[外部设备令牌接入](device-token.md) |
+| `upstream.device_token_file` | 空 | 外部实时设备令牌路径（5 秒热读缓存，单文件上限 64 KiB，拒绝含控制字符内容）。支持**单文件**（仅作用于国内版，国际版不混发）与**按号目录**两种形态：传入目录路径时按 `<dir>/<uid>.txt`（兼容 `<uid>.json` 与无后缀 `<dir>/<uid>`）逐号严格隔离读取、绝不跨号兜底（仅无 `uid` 的国内版登录/探测读取显式 `default.txt`）；文件内容同时支持纯单行文本与 JSON `{"token":"v3:...","platform":"windows|macos"}`（声明 `platform` 时该账号自动切换对应 OS 画像）；Docker 部署请挂载父目录，详见[外部设备令牌接入](device-token.md) |
+| `upstream.device_platform` | `macos` | 全局默认出站设备画像平台：`macos`（默认，Apple Silicon / `darwin` / `arm64`）或 `windows`（Windows x64 / `win32` / `x64`，核对自官方 Windows 5.13.2.46730741 安装包，用于与 Windows / Linux Wine 外部 `X-Device-Token` 供票保持操作系统画像一致）。面板「上游与高级 → 出站请求」保存即生效；当某个账号命中的外部供票显式声明了 `platform` 字段时，按号自动覆盖本项 |
+| `upstream.device_token_max_age` | `0` | 外部设备令牌超期硬作废阈值（热生效）：`"0"` 关闭（超 5 分钟仅在面板标记 `stale` 提醒，仍继续发送）；设为大于 `0` 的 Go 时长（如 `"5m"`）后，只要 `v3:` 外层明文签发时刻（`issued_at`）或动态来源更新时间（文件 `mtime` / 推送时刻）超过此值，网关直接硬作废停发 `X-Device-Token`（宁缺毋滥，绝不回落更旧静态缓存） |
 | `upstream.passthrough_ip` | `false` | 是否把客户端 IP 透传给上游（`X-Forwarded-For` / `X-Real-IP` / `X-Client-IP`）。官方客户端从不出站发这类头，严格对齐官方请保持默认关闭 |
 | `upstream.model_optimization` | `false` | 是否允许上游用对话做模型优化。关闭时每条对话都带 `X-Private-Data: true`（不允许），等于在桌面端手动关掉「模型优化」：国际版 5.9.4 没动过这个开关时也是这样，国内版 5.9.3 起没动过时个人号发 `false`（允许）。打开时个人号发 `false`，企业号（有企业 id，或账号类型是 `ultimate`、`exclusive`）仍发 `true`，和国内版 5.9.3 没动过开关时一样。面板「上游与高级 → 出站请求」可改，保存即生效 |
 | `upstream.tls_fingerprint` | `true` | 出站 TLS 是否按各平台采到的官方运行时 ClientHello 复刻（uTLS；WorkBuddy 桌面、Qoder CLI、Trae Code TTNet、Work 网页及 Trae 授权分别隔离，见[采样基准与边界](official-client.md#分平台传输与身份基准)）。默认开；关掉回落 Go 标准库握手。改 config 后重载生效，对新建连接起用；关闭此项不强制把各平台都改为 HTTP/1.1 |
@@ -149,7 +171,7 @@
 | `pool.max_tpm_global` | `0` | 国际版 WorkBuddy 单账号最近 60 秒累计 Token 上限，只管国际版的号，不回落到 `pool.max_tpm`；`0` = 不限 |
 | `pool.in_flight_wait` | `30s` | 能接请求的号在途都满、每分钟请求数或每分钟 Token 数到上限时，请求最多排队等多久空位，等满才回 503，见[网关与选号](gateway.md#选号策略)。`0` = 不等。Trae／Qoder 的本地账号等位也使用此值，队满与上游排队见[多平台上游](multi-platform.md) |
 | `pool.cross_realm` | `off` | 跨域负载均衡：`off` 关闭、`merge` 合池、`cn_first` 国内版优先；老配置的 `true` 读成 `merge`、`false` 读成 `off`，见[网关与选号](gateway.md#跨域负载均衡) |
-| `pool.credit_floor` | `0` | 积分保底：余额低于该值的账号不再接实测收费的模型；`0` = 关闭 |
+| `pool.credit_floor` | `0` | 全局积分保底：余额低于该值的账号不再接实测收费的模型；`0` = 关闭。可在面板账号详情或批量操作按单账号单独覆盖（`0` = 显式关闭本号保底、`>0` = 独立保底、清除则跟随全局） |
 | `pool.prefer_expiring` | `true` | 有积分快过期的账号选号权重 ×3，优先把快过期的积分用掉 |
 | `pool.expiring_soon` | `168h` | 「快过期」的窗口；空或 `0` 关闭 |
 | `pool.cost_explore_interval` | `30m` | 免费层垄断时，每个窗口把一个真实请求改道给成本未知的账号，以便学到它的真实成本；`0` = 关闭 |
@@ -220,6 +242,7 @@
 | `session_sticky.enabled` | `true` | 同一会话尽量固定用同一个账号 |
 | `session_sticky.ttl` | `30m` | 会话绑定有效期，每次使用滚动续期。过期后再来的请求先回到这段对话用过的号，见[会话粘性](gateway.md#会话粘性) |
 | `session_sticky.gc_interval` | `5m` | 过期绑定清理周期 |
+| `session_sticky.max_per_account` | `0` | 单账号同时允许绑定的未过期活跃粘性会话数默认上限（热生效）；`0` = 不限制。老会话 TTL 过期前不再向满额账号分配新会话，既有绑定续用不受影响；可在面板账号详情或批量操作按单账号单独覆盖，见[会话粘性](gateway.md#会话粘性) |
 | `upstash.url` / `upstash.token` | 空 | Upstash Redis（或任意 `rediss://` 地址）。空 = 不镜像，功能不受影响；配置后池状态、会话绑定与会话记录异步镜像到 Redis |
 
 ## 上游超时
@@ -254,11 +277,12 @@
 | `WB2A_USER_AGENT` | `upstream.user_agent` |
 | `WB2A_CLIENT_VERSION` / `WB2A_CLI_VERSION` | `upstream.client_version` / `upstream.cli_version` |
 | `WB2A_CLIENT_NAME` | `upstream.client_name` |
-| `WB2A_DEVICE_TOKEN` / `WB2A_DEVICE_TOKEN_FILE` | `upstream.device_token` / `upstream.device_token_file` |
+| `WB2A_DEVICE_TOKEN` / `WB2A_DEVICE_TOKEN_FILE` / `WB2A_DEVICE_PLATFORM` / `WB2A_DEVICE_TOKEN_MAX_AGE` | `upstream.device_token` / `upstream.device_token_file` / `upstream.device_platform` / `upstream.device_token_max_age` |
 | `CODEBUDDY_LOGIN_DEVICE_TOKEN` / `CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE` | 登录专用环境变量（可选，64 KiB 上限）：仅用于覆盖 OAuth 登录全链路（`/v2/plugin/auth/state`、`/v2/plugin/auth/token`、取账号）的 `X-Device-Token` 并随登录凭证写入 `device_token`；未设时自动复用 `upstream.device_token_file` / 面板推送 / `upstream.device_token` |
 | `WB2A_PASSTHROUGH_IP` | `upstream.passthrough_ip`（布尔） |
 | `WB2A_MODEL_OPTIMIZATION` | `upstream.model_optimization`（布尔） |
 | `WB2A_TLS_FINGERPRINT` | `upstream.tls_fingerprint`（布尔） |
+| `WB2A_SESSION_MAX_PER_ACCOUNT` | `session_sticky.max_per_account`（非负整数，`0` = 不限） |
 | `WB2A_SANITIZE_FINGERPRINTS` | `features.sanitize_blacklist_fingerprints`（布尔） |
 | `WB2A_PROMPT_MODE` / `WB2A_PROMPT_FILE` | `prompt.mode` / `prompt.file` |
 | `WB2A_PREFER_EXPIRING` / `WB2A_EXPIRING_SOON` | `pool.prefer_expiring`（布尔） / `pool.expiring_soon` |
@@ -281,8 +305,8 @@
 
 ## 热生效与写回规则
 
-- **立即生效**：`api_key`、`cooldown.soft_rate`、`features.*`、`logging.*`、`panel.*`、`pool.*`、`schedule.*`、`model_routes`、`models.hidden`、`models.blocked`。
-- **需要重启**：`listen`、`auth_dir`、`state_file`、`dns_servers`、`server.read_timeout`、`upstream.*`、`prompt.*`、`upstash.*`、`session_sticky.*`。面板在保存后会提示具体是哪几项。
+- **立即生效**：`api_key`、`cooldown.soft_rate`、`features.*`、`logging.*`、`panel.*`、`pool.*`、`schedule.*`、`session_sticky.max_per_account`、`model_routes`、`models.hidden`、`models.blocked`、`models.visible*`。
+- **需要重启**：`listen`、`auth_dir`、`state_file`、`dns_servers`、`server.read_timeout`、`upstream.*`（部分支持热生效见面板标识）、`prompt.*`、`upstash.*`、`session_sticky.enabled`、`session_sticky.ttl`、`session_sticky.gc_interval`。面板在保存后会提示具体是哪几项。
 - 代理池（代理、池和设置）不在 `config.json` 里，存在状态文件同目录的 `proxies.json`，在面板「代理」页改，保存即生效，见[按号代理与代理池](proxy.md#存放备份与日志)。
 - 面板写回配置时做**深合并 + 原子替换**：只更新表单里出现的键，你手写的其他键（包括程序不认识的键）原样保留。
 - 时长字段使用 Go 的写法，如 `600s`、`30m`、`2h`、`168h`。
