@@ -472,11 +472,13 @@ func parseRetryNumber(v, headerName string) (time.Duration, bool) {
 	}
 }
 
-// ParseRateReset 从任何限流响应 body 里统一解析「将在 … 重置」时间（上游 UTC+8 文案）。
-// 成功返回解析出的**墙钟时刻**（按 UTC+8 解释），失败返回零值 + false。
+// ParseRateReset 从任何限流响应 body 里统一解析重置时间：
+//   - 优先解析 CN「将在 … 重置」与 global 英文 "reset at YYYY-MM-DD HH:MM:SS" 文案（按 UTC+8 解释）；
+//   - 文案缺失时再解析结构化 JSON 里的 reset_at / resetAt / quota.reset_at（支持 Unix 秒与毫秒，
+//     对应 5.14.x 6004 / 6023 限免额度耗尽响应）。
 //
 // 是否走模型级豁免、时日对齐到 until 还是 modelCooldowns，由冷却决策侧（pool）按
-// IsModelRateLimit 判定，本函数只负责「把上游明说的恢复时刻抽出来」。没有时间文案
+// IsModelRateLimit 判定，本函数只负责「把上游明说的恢复时刻抽出来」。没有时间字段
 // 的限流也照常由调用方退回有界退避（绝不臆造时间）。
 func ParseRateReset(body string) (time.Time, bool) {
 	// CN 文案优先；global 域 429 body 是英文形态（"will reset at YYYY-MM-DD HH:MM:SS
@@ -487,16 +489,14 @@ func ParseRateReset(body string) (time.Time, bool) {
 	if len(m) < 2 {
 		m = reSoftRateResetEN.FindStringSubmatch(body)
 	}
-	if len(m) < 2 {
-		return time.Time{}, false
+	if len(m) >= 2 {
+		ts := strings.TrimSpace(m[1])
+		ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
+		if t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc); err == nil {
+			return t, true
+		}
 	}
-	ts := strings.TrimSpace(m[1])
-	ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
-	t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t, true
+	return parseStructuredRateReset(body)
 }
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。
@@ -784,6 +784,7 @@ type Client struct {
 	// 空 = 缺省默认 https://www.workbuddy.ai（D5）。
 	ChatBaseGlobal    string
 	BillingBaseGlobal string
+	WebBaseGlobal     string
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
@@ -821,6 +822,10 @@ type Client struct {
 	refresh401Fail  map[string]refresh401FailEntry
 	refresh401Guard map[string]refresh401GuardEntry
 	refresh401Saved map[string]string
+
+	// freeQuotaAuthMu/freeQuotaAuthFlight 限免模型积分授权单飞（按 UID + 模型分桶），见 free_quota.go。
+	freeQuotaAuthMu     sync.Mutex
+	freeQuotaAuthFlight map[string]*freeQuotaAuthCall
 }
 
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：真正禁 h2 /
@@ -990,6 +995,9 @@ func (c *Client) billingBase(a *auth.Auth) string {
 // realm 感知：global 账号切国际站 workbuddy.ai，CN 用 workbuddy.cn。
 func (c *Client) webBase(a *auth.Auth) string {
 	if c.globalOn(a) {
+		if c.WebBaseGlobal != "" {
+			return c.WebBaseGlobal
+		}
 		return defaultGlobalBase
 	}
 	if c.WebBaseCN != "" {
@@ -1152,6 +1160,34 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) (bool,
 		return a.NeedsRefresh(within)
 	}, false)
 	return ran, err
+}
+
+// IsRefreshTokenDead 报告账号当前 RefreshToken 是否已有 12153（ErrSessionDead）永久阻断记录。
+// 定时保活（force=false）据此跳过已吊销 RT；手动保活 / CLI 等人工入口仍允许尝试刷新。
+// 仅在当前 RT 命中永久记录时在锁外尝试采纳磁盘上其他进程写入的新凭证并用新 RT 重判，
+// 无记录的普通账号绝不读盘，避免把写盘失败遗留的旧凭证装回内存。
+func (c *Client) IsRefreshTokenDead(a *auth.Auth) bool {
+	if c == nil || a == nil {
+		return false
+	}
+	key := refreshKey(a)
+	check := func() bool {
+		rt := strings.TrimSpace(a.RefreshTokenValue())
+		if rt == "" {
+			return false
+		}
+		c.refreshMu.Lock()
+		defer c.refreshMu.Unlock()
+		fail, ok := c.refresh401Fail[key]
+		return ok && fail.permanent && fail.rt == rt
+	}
+	if !check() {
+		return false
+	}
+	if adoptNewerTokensFromDisk(a) {
+		return check()
+	}
+	return check()
 }
 
 func (c *Client) refreshTokenSingleFlight(a *auth.Auth, shouldRun func() bool, arm401Guard bool) (bool, bool, error) {
@@ -1440,18 +1476,37 @@ func (c *Client) RefreshAfter401Ctx(ctx context.Context, a *auth.Auth, usedToken
 	if fail, ok := c.refresh401Fail[key]; ok {
 		if fail.rt == rtBefore && (fail.permanent || now.Before(fail.until)) {
 			c.refreshMu.Unlock()
-			return false, fail.err
+			if fail.permanent && (adoptNewerTokensFromDisk(a) || strings.TrimSpace(a.RefreshTokenValue()) != fail.rt) {
+				// 外部进程或并发路径已更新 RT：仅当缓存仍指向旧 fail.rt 时清理并放行后续刷新。
+				c.refreshMu.Lock()
+				if stored, ok := c.refresh401Fail[key]; ok && stored.rt == fail.rt {
+					delete(c.refresh401Fail, key)
+				}
+				c.refreshMu.Unlock()
+			} else {
+				return false, fail.err
+			}
+		} else {
+			// 仅清理属于当前快照 rtBefore 的已过期非永久条目；fail.rt != rtBefore 说明已有并发换发新 RT，
+			// 绝不按 key 盲删，避免慢请求误删新 RT 刚写入的 12153 永久阻断记录。
+			if fail.rt == rtBefore && !fail.permanent {
+				delete(c.refresh401Fail, key)
+			}
+			c.refreshMu.Unlock()
 		}
-		delete(c.refresh401Fail, key)
+	} else {
+		c.refreshMu.Unlock()
 	}
-	c.refreshMu.Unlock()
 
 	expBefore := authExpiresAt(a)
 	var cachedFailErr error
 	ran, leader, err := c.refreshTokenSingleFlightCtx(ctx, a, func() bool {
 		curRT := strings.TrimSpace(a.RefreshTokenValue())
+		if curRT == "" {
+			curRT = rtBefore
+		}
 		if fail, ok := c.refresh401Fail[key]; ok &&
-			(fail.rt == rtBefore || (curRT != "" && fail.rt == curRT)) &&
+			fail.rt == curRT &&
 			(fail.permanent || time.Now().Before(fail.until)) {
 			cachedFailErr = fail.err
 			return false
@@ -2548,10 +2603,14 @@ func (c *Client) probeCatalog(a *auth.Auth) ([]ModelInfo, error) {
 	}()
 	enterprise := <-enterpriseCh
 	v3 := <-v3Ch
+	// 任一路明确返回 12153（ErrSessionDead）即优先透出，避免另一路竞态成功掩盖已吊销会话。
+	if isSessionDead(v3.err) {
+		return nil, v3.err
+	}
+	if isSessionDead(enterprise.err) {
+		return nil, enterprise.err
+	}
 	if enterprise.err != nil && v3.err != nil {
-		if !isSessionDead(enterprise.err) && isSessionDead(v3.err) {
-			return nil, v3.err // 两路全失败时保留 12153 会话失效信号，避免被普通错误掩盖
-		}
 		return nil, enterprise.err // 两路全失败：返回企业端点错误（既有调用方语义零漂移）
 	}
 	if v3.err != nil {
